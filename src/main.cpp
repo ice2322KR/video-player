@@ -138,8 +138,10 @@ static double g_timePos = 0, g_duration = 0, g_volume = 80, g_speed = 1.0;
 static double g_brightness = 0, g_contrast = 0, g_gamma = 0;
 static int g_corner = -1; // 0 좌상 1 우상 2 우하 3 좌하
 static DWORD g_lastMouse = 0;
+static POINT g_lastCursorPos = {-1, -1};
 static bool g_barVisible = true, g_panelVisible = false, g_listVisible = false;
-static std::vector<std::wstring> g_listFiles;
+struct ListEntry { std::wstring path; bool isDir; bool isParent; };
+static std::vector<ListEntry> g_listFiles;
 static std::wstring g_listDir;
 static int g_listScroll = 0, g_listHover = -1;
 static RECT g_savedRect = {};
@@ -152,7 +154,8 @@ static LONG g_savedStyle = 0;
 static int g_dragMode = 0; // 1 탐색 2 볼륨 3 패널 슬라이더
 static int g_dragSlider = -1;
 static HFONT g_font = nullptr, g_fontSmall = nullptr, g_fontBig = nullptr;
-static const int BAR_H = 64, PANEL_W = 300, PANEL_H = 218;
+static HFONT g_fontBar = nullptr, g_fontBarSmall = nullptr;
+static const int BAR_H = 80, PANEL_W = 300, PANEL_H = 218;
 static const UINT WM_MPV_UPDATE = WM_APP + 1;
 
 static void mpvCmd(std::initializer_list<const char*> args) {
@@ -345,6 +348,14 @@ static void showBar(bool show) {
         SetCursor(nullptr);
     }
 }
+// 커서가 실제로 움직였을 때만 true. 창 표시/숨김 변화로 발생하는
+// 가짜 WM_MOUSEMOVE(같은 좌표)가 자동 숨김 타이머를 리셋하지 않게 한다.
+static bool cursorMoved() {
+    POINT pt; GetCursorPos(&pt);
+    if (pt.x == g_lastCursorPos.x && pt.y == g_lastCursorPos.y) return false;
+    g_lastCursorPos = pt;
+    return true;
+}
 static void refreshBar() {  // 표시 내용이 바뀐 경우에만 호출
     if (g_barVisible && g_bar) InvalidateRect(g_bar, nullptr, FALSE);
     if (g_panelVisible && g_panel) InvalidateRect(g_panel, nullptr, FALSE);
@@ -357,34 +368,78 @@ static void togglePanel() {
 
 // ---------- 우클릭 파일 목록 ----------
 static const int LIST_HEADER_H = 52, LIST_ITEM_H = 36;
-static void populateList() {
-    if (g_loaded && g_index >= 0 && g_index < (int)g_playlist.size())
-        g_listDir = dirOf(g_playlist[g_index]);
-    else {
-        ensureDefaultDir();
-        g_listDir = DEFAULT_DIR;
-    }
-    g_listFiles.clear();
+static std::wstring joinPath(const std::wstring& dir, const std::wstring& name) {
+    if (dir.empty()) return name;
+    wchar_t last = dir.back();
+    if (last == L'\\' || last == L'/') return dir + name;
+    return dir + L"\\" + name;
+}
+static std::wstring parentDirOf(const std::wstring& dir) {
+    std::wstring d = dir;
+    while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    size_t slash = d.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    if (slash == 2 && d.size() >= 2 && d[1] == L':') return d.substr(0, 3); // D:\\downloads -> D:\\
+    if (slash == 0) return L"";
+    std::wstring parent = d.substr(0, slash);
+    if (parent.size() == 2 && parent[1] == L':') parent += L"\\";
+    if (parent == d) return L"";
+    return parent;
+}
+static void loadListDir(const std::wstring& dir) {
+    g_listDir = dir;
+    while (g_listDir.size() > 3 && (g_listDir.back() == L'\\' || g_listDir.back() == L'/'))
+        g_listDir.pop_back();
+    std::vector<ListEntry> dirs, files;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((g_listDir + L"\\*").c_str(), &fd);
+    HANDLE h = FindFirstFileW(joinPath(g_listDir, L"*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             std::wstring name = fd.cFileName;
-            if (isVideoFile(name)) g_listFiles.push_back(g_listDir + L"\\" + name);
+            if (name == L"." || name == L"..") continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
+                dirs.push_back({joinPath(g_listDir, name), true, false});
+            } else if (isVideoFile(name)) {
+                files.push_back({joinPath(g_listDir, name), false, false});
+            }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    std::sort(g_listFiles.begin(), g_listFiles.end(),
-              [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    auto byName = [](const ListEntry& a, const ListEntry& b) {
+        return _wcsicmp(a.path.c_str(), b.path.c_str()) < 0;
+    };
+    std::sort(dirs.begin(), dirs.end(), byName);
+    std::sort(files.begin(), files.end(), byName);
+    g_listFiles.clear();
+    std::wstring parent = parentDirOf(g_listDir);
+    if (!parent.empty()) g_listFiles.push_back({parent, true, true});
+    g_listFiles.insert(g_listFiles.end(), dirs.begin(), dirs.end());
+    g_listFiles.insert(g_listFiles.end(), files.begin(), files.end());
     g_listScroll = 0; g_listHover = -1;
     // 현재 파일이 보이도록 스크롤
     if (g_index >= 0 && g_index < (int)g_playlist.size()) {
         for (int i = 0; i < (int)g_listFiles.size(); i++)
-            if (_wcsicmp(g_listFiles[i].c_str(), g_playlist[g_index].c_str()) == 0) {
+            if (!g_listFiles[i].isDir &&
+                _wcsicmp(g_listFiles[i].path.c_str(), g_playlist[g_index].c_str()) == 0) {
                 g_listScroll = std::max(0, i - 3);
                 break;
             }
+    }
+}
+static void populateList() {
+    if (g_loaded && g_index >= 0 && g_index < (int)g_playlist.size())
+        loadListDir(dirOf(g_playlist[g_index]));
+    else {
+        ensureDefaultDir();
+        loadListDir(DEFAULT_DIR);
+    }
+}
+static void goParentList() {
+    std::wstring parent = parentDirOf(g_listDir);
+    if (!parent.empty()) {
+        loadListDir(parent);
+        InvalidateRect(g_list, nullptr, FALSE);
     }
 }
 static void closeList() {
@@ -432,8 +487,10 @@ static void paintList(HWND hwnd) {
     int count = listVisibleCount(hwnd);
     int maxScroll = std::max(0, (int)g_listFiles.size() - count);
     g_listScroll = std::min(g_listScroll, maxScroll);
-    if (g_listFiles.empty()) {
-        RECT er = {16, LIST_HEADER_H + 16, W - 16, LIST_HEADER_H + 80};
+    bool hasVideo = false;
+    for (auto& e : g_listFiles) if (!e.isDir) { hasVideo = true; break; }
+    if (!hasVideo) {
+        RECT er = {16, H - 56, W - 16, H - 8};
         SetTextColor(dc, RGB(170, 170, 180)); SelectObject(dc, g_fontSmall);
         DrawTextW(dc, L"이 폴더에 동영상 파일이 없습니다.", -1, &er,
                   DT_LEFT | DT_TOP | DT_WORDBREAK);
@@ -445,14 +502,18 @@ static void paintList(HWND hwnd) {
         if (i >= (int)g_listFiles.size()) break;
         RECT ir = {6, LIST_HEADER_H + row * LIST_ITEM_H, W - 6,
                    LIST_HEADER_H + (row + 1) * LIST_ITEM_H};
-        bool isCurrent = !current.empty() &&
-            _wcsicmp(g_listFiles[i].c_str(), current.c_str()) == 0;
+        const ListEntry& e = g_listFiles[i];
+        bool isCurrent = !e.isDir && !current.empty() &&
+            _wcsicmp(e.path.c_str(), current.c_str()) == 0;
         if (isCurrent) drawRoundRect(dc, ir, RGB(0, 110, 220));
         else if (i == g_listHover) drawRoundRect(dc, ir, RGB(40, 40, 50));
         RECT tr = {ir.left + 12, ir.top, ir.right - 8, ir.bottom};
-        SetTextColor(dc, isCurrent ? RGB(255, 255, 255) : RGB(225, 225, 232));
+        SetTextColor(dc, isCurrent ? RGB(255, 255, 255)
+                                   : e.isDir ? RGB(255, 205, 110) : RGB(225, 225, 232));
         SelectObject(dc, g_fontSmall);
-        std::wstring label = (isCurrent ? L"▶  " : L"") + nameOf(g_listFiles[i]);
+        std::wstring label = e.isParent ? L"⬆  상위 폴더 (..)"
+                             : e.isDir  ? L"📁  " + nameOf(e.path)
+                             : (isCurrent ? L"▶  " : L"") + nameOf(e.path);
         DrawTextW(dc, label.c_str(), -1, &tr,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
@@ -474,7 +535,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintList(hwnd); return 0;
     case WM_MOUSEMOVE: {
-        showBar();
+        if (cursorMoved()) showBar();
         int y = GET_Y_LPARAM(lp);
         int row = (y - LIST_HEADER_H) / LIST_ITEM_H;
         int idx = (y >= LIST_HEADER_H) ? g_listScroll + row : -1;
@@ -501,9 +562,12 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (y >= LIST_HEADER_H) {
             int idx = g_listScroll + (y - LIST_HEADER_H) / LIST_ITEM_H;
             if (idx >= 0 && idx < (int)g_listFiles.size()) {
-                std::wstring file = g_listFiles[idx];
-                openFile(file);
-                populateList();
+                ListEntry e = g_listFiles[idx];
+                if (e.isDir) {
+                    loadListDir(e.path);
+                } else {
+                    openFile(e.path);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
@@ -515,6 +579,7 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) closeList();
+        else if (wp == VK_BACK) goParentList();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -526,18 +591,24 @@ struct BarLayout {
 };
 static BarLayout barLayout(int W) {
     BarLayout L;
-    L.seek = {16, 8, W - 16, 22};
-    int y = 28, h = 30;
-    L.prev = {12, y, 48, y + h};
-    L.play = {52, y, 100, y + h};
-    L.next = {104, y, 140, y + h};
-    L.time = {148, y, 330, y + h};
-    L.full = {W - 56, y, W - 12, y + h};
-    L.corner = {W - 128, y, W - 60, y + h};
-    L.adjust = {W - 188, y, W - 132, y + h};
-    L.speed = {W - 248, y, W - 192, y + h};
-    L.vol = {W - 368, y + 8, W - 258, y + 22};
-    L.volIcon = {W - 398, y, W - 370, y + h};
+    L.seek = {16, 10, W - 16, 26};
+    int y = 34, h = 40;
+    L.prev = {12, y, 58, y + h};
+    L.play = {62, y, 120, y + h};
+    L.next = {124, y, 170, y + h};
+    L.full = {W - 66, y, W - 12, y + h};
+    L.corner = {W - 152, y, W - 70, y + h};
+    L.adjust = {W - 222, y, W - 156, y + h};
+    L.speed = {W - 292, y, W - 226, y + h};
+    if (W >= 860) {
+        L.time = {180, y, 400, y + h};
+        L.vol = {W - 432, y + 10, W - 302, y + 30};
+        L.volIcon = {W - 482, y, W - 436, y + h};
+    } else {
+        L.time = {180, y, std::max(180, W - 300), y + h};
+        L.vol = {0, 0, 0, 0};
+        L.volIcon = {0, 0, 0, 0};
+    }
     return L;
 }
 static void drawRoundRect(HDC dc, RECT r, COLORREF fill) {
@@ -581,20 +652,20 @@ static void paintBar(HWND hwnd) {
     double frac = (g_duration > 0) ? g_timePos / g_duration : 0;
     drawSlider(dc, L.seek, frac, RGB(0, 140, 255));
     COLORREF white = RGB(240, 240, 245), dim = RGB(170, 170, 180);
-    drawTextC(dc, L"◀◀", L.prev, white, g_font);
+    drawTextC(dc, L"◀◀", L.prev, white, g_fontBar);
     drawTextC(dc, g_paused ? L"▶" : L"❚❚", L.play, white, g_fontBig);
-    drawTextC(dc, L"▶▶", L.next, white, g_font);
+    drawTextC(dc, L"▶▶", L.next, white, g_fontBar);
     std::wstring time = fmtTime(g_timePos) + L" / " + fmtTime(g_duration);
     RECT tr = L.time;
-    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, dim); SelectObject(dc, g_fontSmall);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, white); SelectObject(dc, g_fontBarSmall);
     DrawTextW(dc, time.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    drawTextC(dc, g_muted ? L"무음" : L"소리", L.volIcon, white, g_font);
-    drawSlider(dc, L.vol, g_muted ? 0 : g_volume / 130.0, RGB(0, 200, 160));
+    if (L.volIcon.right > L.volIcon.left) drawTextC(dc, g_muted ? L"무음" : L"소리", L.volIcon, white, g_fontBarSmall);
+    if (L.vol.right > L.vol.left) drawSlider(dc, L.vol, g_muted ? 0 : g_volume / 130.0, RGB(0, 200, 160));
     wchar_t spd[16]; swprintf(spd, 16, L"%.2gx", g_speed);
-    drawTextC(dc, spd, L.speed, white, g_fontSmall);
-    drawTextC(dc, L"명암", L.adjust, white, g_fontSmall);
-    drawTextC(dc, L"귀퉁이", L.corner, white, g_fontSmall);
-    drawTextC(dc, g_fullscreen ? L"창" : L"전체", L.full, white, g_font);
+    drawTextC(dc, spd, L.speed, white, g_fontBarSmall);
+    drawTextC(dc, L"명암", L.adjust, white, g_fontBarSmall);
+    drawTextC(dc, L"귀퉁이", L.corner, white, g_fontBarSmall);
+    drawTextC(dc, g_fullscreen ? L"창" : L"전체", L.full, white, g_fontBarSmall);
     BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
     DeleteObject(bmp); DeleteDC(dc);
     EndPaint(hwnd, &ps);
@@ -621,7 +692,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintBar(hwnd); return 0;
     case WM_MOUSEMOVE: {
-        showBar();
+        if (cursorMoved()) showBar();
         int x = GET_X_LPARAM(lp);
         if (g_dragMode == 1) { barSeekTo(x, W); InvalidateRect(hwnd, nullptr, FALSE); }
         else if (g_dragMode == 2) { barVolTo(x, W); InvalidateRect(hwnd, nullptr, FALSE); }
@@ -643,7 +714,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    case WM_LBUTTONUP: g_dragMode = 0; ReleaseCapture(); return 0;
+    case WM_LBUTTONUP: g_dragMode = 0; ReleaseCapture(); g_lastMouse = GetTickCount(); return 0;
     case WM_RBUTTONDOWN: toggleList(); return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
@@ -715,7 +786,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: paintPanel(hwnd); return 0;
     case WM_MOUSEMOVE:
-        showBar();
+        if (cursorMoved()) showBar();
         if (g_dragMode == 3 && g_dragSlider >= 0) {
             panelSetFromX(g_dragSlider, GET_X_LPARAM(lp));
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -740,7 +811,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(g_bar, nullptr, FALSE);
         return 0;
     }
-    case WM_LBUTTONUP: g_dragMode = 0; g_dragSlider = -1; ReleaseCapture(); return 0;
+    case WM_LBUTTONUP: g_dragMode = 0; g_dragSlider = -1; ReleaseCapture(); g_lastMouse = GetTickCount(); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -835,7 +906,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_MOUSEMOVE:
-        showBar();
+        if (cursorMoved()) showBar();
         return 0;
     case WM_SETCURSOR:
         if (!g_barVisible && LOWORD(lp) == HTCLIENT) { SetCursor(nullptr); return TRUE; }
@@ -868,12 +939,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) {
             pollMpv();
-            if (g_barVisible && !g_panelVisible && !g_listVisible && g_dragMode == 0 &&
+            // 커서가 바 위에 있어도 숨긴다. 슬라이더 드래그 중이거나
+            // 파일 목록이 열려 있을 때만 유지한다.
+            if (g_barVisible && !g_listVisible && g_dragMode == 0 &&
                 GetTickCount() - g_lastMouse > 2500) {
-                POINT pt; GetCursorPos(&pt);
-                RECT br; GetWindowRect(g_bar, &br);
-                if (PtInRect(&br, pt)) g_lastMouse = GetTickCount();
-                else showBar(false);
+                showBar(false);
             }
         } else if (wp == 99) {
             KillTimer(hwnd, 99);
@@ -893,6 +963,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'C': moveToCorner(); break;
         case 'O': if (ctrl) openDialog(); break;
         case 'L': toggleList(); break;
+        case VK_BACK: if (g_listVisible) goParentList(); break;
         case VK_OEM_4: setSpeed(g_speed - 0.1); break; // [
         case VK_OEM_6: setSpeed(g_speed + 0.1); break; // ]
         case VK_NEXT: playNext(1); break;
@@ -943,7 +1014,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     }
     g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
     g_fontSmall = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
-    g_fontBig = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
+    g_fontBig = CreateFontW(-26, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
+    g_fontBar = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
+    g_fontBarSmall = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
 
     WNDCLASSW wc = {};
     wc.style = CS_DBLCLKS | CS_OWNDC;
