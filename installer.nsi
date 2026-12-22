@@ -8,6 +8,8 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "assets\icon.ico"
+!define MUI_UNICON "assets\icon.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -27,8 +29,9 @@ Section "Video Player" SecMain
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayName" "Video Player"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.1.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.1.1"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "Publisher" "ice2322KR"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayIcon" "$INSTDIR\VideoPlayer.exe"
   ; 연결 프로그램 등록 (열기 메뉴에 표시)
   WriteRegStr HKCR "VideoPlayer.Video" "" "동영상 파일"
   WriteRegStr HKCR "VideoPlayer.Video\shell\open\command" "" "$\"$INSTDIR\VideoPlayer.exe$\" $\"%1$\""
