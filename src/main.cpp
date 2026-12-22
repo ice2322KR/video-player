@@ -117,6 +117,7 @@ static std::wstring nameOf(const std::wstring& path) {
     size_t slash = path.find_last_of(L"\\/");
     return (slash == std::wstring::npos) ? path : path.substr(slash + 1);
 }
+static const wchar_t* DEFAULT_DIR = L"D:\\downloads";
 static bool ensureDefaultDir() {
     DWORD attr = GetFileAttributesW(DEFAULT_DIR);
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
@@ -141,7 +142,6 @@ static bool g_barVisible = true, g_panelVisible = false, g_listVisible = false;
 static std::vector<std::wstring> g_listFiles;
 static std::wstring g_listDir;
 static int g_listScroll = 0, g_listHover = -1;
-static const wchar_t* DEFAULT_DIR = L"D:\\downloads";
 static RECT g_savedRect = {};
 static RECT g_normalRect = {};
 static bool g_cornerMode = false;
@@ -405,7 +405,7 @@ static void toggleList(bool forceShow) {
 }
 static int listVisibleCount(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc);
-    return std::max(1, (rc.bottom - LIST_HEADER_H) / LIST_ITEM_H);
+    return std::max(1, (int)(rc.bottom - LIST_HEADER_H) / LIST_ITEM_H);
 }
 static void paintList(HWND hwnd) {
     PAINTSTRUCT ps;
