@@ -1,4 +1,6 @@
 // Video Player - 작고 빠른 Windows 동영상 플레이어 (Win32 + libmpv)
+#define UNICODE
+#define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
