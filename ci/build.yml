@@ -1,0 +1,70 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download libmpv
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "video-player-ci" }
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' -and $_.name -notmatch '-v3-' } | Select-Object -First 1
+          if (-not $asset) { throw "libmpv asset not found" }
+          Write-Host "libmpv: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
+          7z x mpv-dev.7z -ompv-dev -y | Out-Null
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $dll = Get-ChildItem -Recurse mpv-dev -Filter libmpv-2.dll | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found" }
+          Copy-Item $dll.FullName dist\libmpv-2.dll
+
+      - name: Build (MSVC)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VS=%%i
+          echo VS=%VS%
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /O2 /MT /std:c++17 /utf-8 /EHsc /W3 src\main.cpp /Fe:dist\VideoPlayer.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:app.manifest user32.lib gdi32.lib shell32.lib comdlg32.lib opengl32.lib dwmapi.lib
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Make installer and portable zip
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+          Compress-Archive -Path dist\VideoPlayer.exe, dist\libmpv-2.dll -DestinationPath dist\VideoPlayer-portable.zip -Force
+          Get-ChildItem dist | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoPlayer
+          path: |
+            dist/VideoPlayer-Setup.exe
+            dist/VideoPlayer-portable.zip
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0
+          name: Video Player v0.1.0
+          body: |
+            작고 빠른 Windows 동영상 플레이어 첫 릴리스입니다.
+            - VideoPlayer-Setup.exe: 설치 버전
+            - VideoPlayer-portable.zip: 무설치 버전
+          files: |
+            dist/VideoPlayer-Setup.exe
+            dist/VideoPlayer-portable.zip
