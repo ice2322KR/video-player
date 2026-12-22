@@ -109,9 +109,23 @@ static std::wstring fmtTime(double sec) {
     return buf;
 }
 static double clampd(double v, double lo, double hi) { return std::min(hi, std::max(lo, v)); }
+static std::wstring dirOf(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? L"." : path.substr(0, slash);
+}
+static std::wstring nameOf(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+}
+static bool ensureDefaultDir() {
+    DWORD attr = GetFileAttributesW(DEFAULT_DIR);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    return CreateDirectoryW(DEFAULT_DIR, nullptr) != 0 ||
+           GetFileAttributesW(DEFAULT_DIR) != INVALID_FILE_ATTRIBUTES;
+}
 
 // ---------- 전역 상태 ----------
-static HWND g_main = nullptr, g_bar = nullptr, g_panel = nullptr;
+static HWND g_main = nullptr, g_bar = nullptr, g_panel = nullptr, g_list = nullptr;
 static HDC g_dc = nullptr;
 static HGLRC g_glrc = nullptr;
 static mpv_handle* g_mpv = nullptr;
@@ -123,7 +137,11 @@ static double g_timePos = 0, g_duration = 0, g_volume = 80, g_speed = 1.0;
 static double g_brightness = 0, g_contrast = 0, g_gamma = 0;
 static int g_corner = -1; // 0 좌상 1 우상 2 우하 3 좌하
 static DWORD g_lastMouse = 0;
-static bool g_barVisible = true, g_panelVisible = false;
+static bool g_barVisible = true, g_panelVisible = false, g_listVisible = false;
+static std::vector<std::wstring> g_listFiles;
+static std::wstring g_listDir;
+static int g_listScroll = 0, g_listHover = -1;
+static const wchar_t* DEFAULT_DIR = L"D:\\downloads";
 static RECT g_savedRect = {};
 static LONG g_savedStyle = 0;
 static int g_dragMode = 0; // 1 탐색 2 볼륨 3 패널 슬라이더
@@ -150,6 +168,8 @@ static int mpvGetFlag(const char* name, int def = 0) {
     return v;
 }
 static void showBar(bool show = true);
+static void toggleList(bool forceShow = false);
+static void closeList();
 static void layoutChildren();
 static void updateTitle();
 
@@ -277,9 +297,16 @@ static void layoutChildren() {
     int W = rc.right, H = rc.bottom;
     if (g_bar) MoveWindow(g_bar, 0, H - BAR_H, W, BAR_H, TRUE);
     if (g_panel) MoveWindow(g_panel, std::max(8, W - PANEL_W - 12), H - BAR_H - PANEL_H - 10, PANEL_W, PANEL_H, TRUE);
+    if (g_list) {
+        int lw = std::min(360, std::max(240, W * 2 / 5));
+        MoveWindow(g_list, W - lw, 0, lw, std::max(0, H - BAR_H), TRUE);
+    }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
+static void drawRoundRect(HDC dc, RECT r, COLORREF fill);
+static void drawTextC(HDC dc, const std::wstring& t, RECT r, COLORREF color, HFONT font);
+static void drawSlider(HDC dc, RECT r, double frac, COLORREF accent);
 // ---------- 상태/컨트롤 바 표시 ----------
 static void showBar(bool show) {
     g_lastMouse = GetTickCount();
@@ -300,6 +327,170 @@ static void togglePanel() {
     g_panelVisible = !g_panelVisible;
     ShowWindow(g_panel, g_panelVisible ? SW_SHOWNA : SW_HIDE);
     if (g_panelVisible) { showBar(); InvalidateRect(g_panel, nullptr, FALSE); }
+}
+
+// ---------- 우클릭 파일 목록 ----------
+static const int LIST_HEADER_H = 52, LIST_ITEM_H = 36;
+static void populateList() {
+    if (g_loaded && g_index >= 0 && g_index < (int)g_playlist.size())
+        g_listDir = dirOf(g_playlist[g_index]);
+    else {
+        ensureDefaultDir();
+        g_listDir = DEFAULT_DIR;
+    }
+    g_listFiles.clear();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((g_listDir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring name = fd.cFileName;
+            if (isVideoFile(name)) g_listFiles.push_back(g_listDir + L"\\" + name);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(g_listFiles.begin(), g_listFiles.end(),
+              [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    g_listScroll = 0; g_listHover = -1;
+    // 현재 파일이 보이도록 스크롤
+    if (g_index >= 0 && g_index < (int)g_playlist.size()) {
+        for (int i = 0; i < (int)g_listFiles.size(); i++)
+            if (_wcsicmp(g_listFiles[i].c_str(), g_playlist[g_index].c_str()) == 0) {
+                g_listScroll = std::max(0, i - 3);
+                break;
+            }
+    }
+}
+static void closeList() {
+    if (!g_listVisible) return;
+    g_listVisible = false;
+    if (g_list) ShowWindow(g_list, SW_HIDE);
+    if (g_main) SetFocus(g_main);
+}
+static void toggleList(bool forceShow) {
+    if (g_listVisible && !forceShow) { closeList(); return; }
+    populateList();
+    g_listVisible = true;
+    layoutChildren();
+    ShowWindow(g_list, SW_SHOWNA);
+    BringWindowToTop(g_list);
+    showBar();
+    InvalidateRect(g_list, nullptr, FALSE);
+}
+static int listVisibleCount(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    return std::max(1, (rc.bottom - LIST_HEADER_H) / LIST_ITEM_H);
+}
+static void paintList(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc0 = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bmp = CreateCompatibleBitmap(dc0, W, H);
+    SelectObject(dc, bmp);
+    HBRUSH bg = CreateSolidBrush(RGB(16, 16, 20));
+    FillRect(dc, &rc, bg); DeleteObject(bg);
+    // 왼쪽 경계선
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(52, 52, 62));
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, 0, 0, nullptr); LineTo(dc, 0, H);
+    SelectObject(dc, op); DeleteObject(pen);
+    SetBkMode(dc, TRANSPARENT);
+    RECT hr = {16, 6, W - 12, 30};
+    SetTextColor(dc, RGB(240, 240, 245)); SelectObject(dc, g_font);
+    DrawTextW(dc, L"파일 목록", -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT dr = {16, 28, W - 12, LIST_HEADER_H};
+    SetTextColor(dc, RGB(150, 150, 162)); SelectObject(dc, g_fontSmall);
+    DrawTextW(dc, g_listDir.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+    int count = listVisibleCount(hwnd);
+    int maxScroll = std::max(0, (int)g_listFiles.size() - count);
+    g_listScroll = std::min(g_listScroll, maxScroll);
+    if (g_listFiles.empty()) {
+        RECT er = {16, LIST_HEADER_H + 16, W - 16, LIST_HEADER_H + 80};
+        SetTextColor(dc, RGB(170, 170, 180)); SelectObject(dc, g_fontSmall);
+        DrawTextW(dc, L"이 폴더에 동영상 파일이 없습니다.", -1, &er,
+                  DT_LEFT | DT_TOP | DT_WORDBREAK);
+    }
+    std::wstring current;
+    if (g_index >= 0 && g_index < (int)g_playlist.size()) current = g_playlist[g_index];
+    for (int row = 0; row < count; row++) {
+        int i = g_listScroll + row;
+        if (i >= (int)g_listFiles.size()) break;
+        RECT ir = {6, LIST_HEADER_H + row * LIST_ITEM_H, W - 6,
+                   LIST_HEADER_H + (row + 1) * LIST_ITEM_H};
+        bool isCurrent = !current.empty() &&
+            _wcsicmp(g_listFiles[i].c_str(), current.c_str()) == 0;
+        if (isCurrent) drawRoundRect(dc, ir, RGB(0, 110, 220));
+        else if (i == g_listHover) drawRoundRect(dc, ir, RGB(40, 40, 50));
+        RECT tr = {ir.left + 12, ir.top, ir.right - 8, ir.bottom};
+        SetTextColor(dc, isCurrent ? RGB(255, 255, 255) : RGB(225, 225, 232));
+        SelectObject(dc, g_fontSmall);
+        std::wstring label = (isCurrent ? L"▶  " : L"") + nameOf(g_listFiles[i]);
+        DrawTextW(dc, label.c_str(), -1, &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    // 스크롤바
+    if ((int)g_listFiles.size() > count) {
+        int trackH = H - LIST_HEADER_H - 8;
+        int thumbH = std::max(30, trackH * count / (int)g_listFiles.size());
+        int thumbY = LIST_HEADER_H + 4 +
+            (maxScroll > 0 ? (trackH - thumbH) * g_listScroll / maxScroll : 0);
+        RECT sb = {W - 7, thumbY, W - 3, thumbY + thumbH};
+        drawRoundRect(dc, sb, RGB(90, 90, 104));
+    }
+    BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+    DeleteObject(bmp); DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: paintList(hwnd); return 0;
+    case WM_MOUSEMOVE: {
+        showBar();
+        int y = GET_Y_LPARAM(lp);
+        int row = (y - LIST_HEADER_H) / LIST_ITEM_H;
+        int idx = (y >= LIST_HEADER_H) ? g_listScroll + row : -1;
+        if (idx >= (int)g_listFiles.size()) idx = -1;
+        if (idx != g_listHover) { g_listHover = idx; InvalidateRect(hwnd, nullptr, FALSE); }
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_listHover = -1; InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        int count = listVisibleCount(hwnd);
+        int maxScroll = std::max(0, (int)g_listFiles.size() - count);
+        g_listScroll = std::min(maxScroll, std::max(0, g_listScroll + (delta > 0 ? -3 : 3)));
+        showBar();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int y = GET_Y_LPARAM(lp);
+        if (y >= LIST_HEADER_H) {
+            int idx = g_listScroll + (y - LIST_HEADER_H) / LIST_ITEM_H;
+            if (idx >= 0 && idx < (int)g_listFiles.size()) {
+                std::wstring file = g_listFiles[idx];
+                openFile(file);
+                populateList();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        showBar();
+        return 0;
+    }
+    case WM_RBUTTONDOWN:
+        closeList();
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) closeList();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // ---------- 컨트롤 바 ----------
@@ -425,6 +616,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP: g_dragMode = 0; ReleaseCapture(); return 0;
+    case WM_RBUTTONDOWN: toggleList(); return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (GetKeyState(VK_CONTROL) & 0x8000) setSpeed(g_speed + (delta > 0 ? 0.1 : -0.1));
@@ -534,6 +726,7 @@ static void openDialog() {
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"동영상 열기";
+    if (ensureDefaultDir()) ofn.lpstrInitialDir = DEFAULT_DIR;
     if (GetOpenFileNameW(&ofn)) openFile(file);
 }
 static void renderFrame() {
@@ -614,7 +807,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_LBUTTONDOWN:
         SetFocus(hwnd);
+        if (g_listVisible) closeList();
         showBar();
+        return 0;
+    case WM_RBUTTONDOWN:
+        SetFocus(hwnd);
+        toggleList();
         return 0;
     case WM_LBUTTONDBLCLK:
         setFullscreen(!g_fullscreen);
@@ -635,7 +833,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) {
             pollMpv();
-            if (g_barVisible && !g_panelVisible && g_dragMode == 0 &&
+            if (g_barVisible && !g_panelVisible && !g_listVisible && g_dragMode == 0 &&
                 GetTickCount() - g_lastMouse > 2500) {
                 POINT pt; GetCursorPos(&pt);
                 RECT br; GetWindowRect(g_bar, &br);
@@ -658,12 +856,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'F': setFullscreen(!g_fullscreen); break;
         case 'C': moveToCorner(); break;
         case 'O': if (ctrl) openDialog(); break;
+        case 'L': toggleList(); break;
         case VK_OEM_4: setSpeed(g_speed - 0.1); break; // [
         case VK_OEM_6: setSpeed(g_speed + 0.1); break; // ]
         case VK_NEXT: playNext(1); break;
         case VK_PRIOR: playNext(-1); break;
         case VK_ESCAPE:
-            if (g_panelVisible) togglePanel();
+            if (g_listVisible) closeList();
+            else if (g_panelVisible) togglePanel();
             else if (g_fullscreen) setFullscreen(false);
             break;
         }
@@ -706,6 +906,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.lpszClassName = L"VideoPlayerMain";
     RegisterClassW(&wc);
     WNDCLASSW bc = {};
@@ -714,6 +915,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     bc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     bc.lpszClassName = L"VideoPlayerBar";
     RegisterClassW(&bc);
+    WNDCLASSW lc = {};
+    lc.lpfnWndProc = ListProc;
+    lc.hInstance = inst;
+    lc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    lc.lpszClassName = L"VideoPlayerList";
+    RegisterClassW(&lc);
     WNDCLASSW pc = {};
     pc.lpfnWndProc = PanelProc;
     pc.hInstance = inst;
@@ -732,6 +939,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         0, 0, 960, BAR_H, g_main, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(0, L"VideoPlayerPanel", L"", WS_CHILD,
         0, 0, PANEL_W, PANEL_H, g_main, nullptr, inst, nullptr);
+    g_list = CreateWindowExW(0, L"VideoPlayerList", L"", WS_CHILD,
+        0, 0, 340, 400, g_main, nullptr, inst, nullptr);
+    ensureDefaultDir();
 
     // OpenGL 컨텍스트
     g_dc = GetDC(g_main);
