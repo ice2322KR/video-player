@@ -29,7 +29,7 @@ Section "Video Player" SecMain
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayName" "Video Player"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.1.1"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.1.2"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "Publisher" "ice2322KR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayIcon" "$INSTDIR\VideoPlayer.exe"
   ; 연결 프로그램 등록 (열기 메뉴에 표시)
