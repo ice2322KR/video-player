@@ -1,0 +1,60 @@
+Unicode True
+!include "MUI2.nsh"
+
+Name "Video Player"
+OutFile "dist\VideoPlayer-Setup.exe"
+InstallDir "$PROGRAMFILES64\VideoPlayer"
+RequestExecutionLevel admin
+SetCompressor /SOLID lzma
+
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "Korean"
+
+Section "Video Player" SecMain
+  SetOutPath "$INSTDIR"
+  File "dist\VideoPlayer.exe"
+  File "dist\libmpv-2.dll"
+  CreateShortcut "$DESKTOP\Video Player.lnk" "$INSTDIR\VideoPlayer.exe"
+  CreateDirectory "$SMPROGRAMS\Video Player"
+  CreateShortcut "$SMPROGRAMS\Video Player\Video Player.lnk" "$INSTDIR\VideoPlayer.exe"
+  CreateShortcut "$SMPROGRAMS\Video Player\제거.lnk" "$INSTDIR\Uninstall.exe"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayName" "Video Player"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.1.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "Publisher" "ice2322KR"
+  ; 연결 프로그램 등록 (열기 메뉴에 표시)
+  WriteRegStr HKCR "VideoPlayer.Video" "" "동영상 파일"
+  WriteRegStr HKCR "VideoPlayer.Video\shell\open\command" "" "$\"$INSTDIR\VideoPlayer.exe$\" $\"%1$\""
+  WriteRegStr HKCR "Applications\VideoPlayer.exe\shell\open\command" "" "$\"$INSTDIR\VideoPlayer.exe$\" $\"%1$\""
+  WriteRegStr HKCR ".mp4\OpenWithProgids" "VideoPlayer.Video" ""
+  WriteRegStr HKCR ".mkv\OpenWithProgids" "VideoPlayer.Video" ""
+  WriteRegStr HKCR ".avi\OpenWithProgids" "VideoPlayer.Video" ""
+  WriteRegStr HKCR ".mov\OpenWithProgids" "VideoPlayer.Video" ""
+  WriteRegStr HKCR ".webm\OpenWithProgids" "VideoPlayer.Video" ""
+  WriteRegStr HKCR ".wmv\OpenWithProgids" "VideoPlayer.Video" ""
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\VideoPlayer.exe"
+  Delete "$INSTDIR\libmpv-2.dll"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  Delete "$DESKTOP\Video Player.lnk"
+  RMDir /r "$SMPROGRAMS\Video Player"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer"
+  DeleteRegKey HKCR "VideoPlayer.Video"
+  DeleteRegKey HKCR "Applications\VideoPlayer.exe"
+  DeleteRegValue HKCR ".mp4\OpenWithProgids" "VideoPlayer.Video"
+  DeleteRegValue HKCR ".mkv\OpenWithProgids" "VideoPlayer.Video"
+  DeleteRegValue HKCR ".avi\OpenWithProgids" "VideoPlayer.Video"
+  DeleteRegValue HKCR ".mov\OpenWithProgids" "VideoPlayer.Video"
+  DeleteRegValue HKCR ".webm\OpenWithProgids" "VideoPlayer.Video"
+  DeleteRegValue HKCR ".wmv\OpenWithProgids" "VideoPlayer.Video"
+SectionEnd
