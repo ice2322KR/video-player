@@ -1,0 +1,7 @@
+dist/
+mpv-dev/
+mpv-dev.7z
+*.obj
+*.exe
+*.dll
+*.zip
