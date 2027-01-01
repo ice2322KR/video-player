@@ -30,7 +30,7 @@ Section "Video Player" SecMain
   SetOutPath "$INSTDIR"
   File "dist\VideoPlayer.exe"
   File "dist\libmpv-2.dll"
-  File "/oname=기능안내.png" "docseature-guide.png"
+  File "/oname=기능안내.png" "docs\feature-guide.png"
   CreateShortcut "$DESKTOP\Video Player.lnk" "$INSTDIR\VideoPlayer.exe"
   CreateDirectory "$SMPROGRAMS\Video Player"
   CreateShortcut "$SMPROGRAMS\Video Player\Video Player.lnk" "$INSTDIR\VideoPlayer.exe"
