@@ -71,8 +71,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.2
-          name: 간단재생기 v0.2.2
+          tag_name: v0.2.3
+          name: 간단재생기 v0.2.3
           body: |
             음악 파일 재생, macOS 스타일 UI, 폴더 재생목록, 화면 캡처, 온라인 자동 업데이트 버전입니다.
             - VideoPlayer-Setup.exe: 설치 버전

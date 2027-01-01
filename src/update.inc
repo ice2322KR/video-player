@@ -1,6 +1,6 @@
 
 // ---------- 온라인 자동 업데이트 (sm-teacher 매니페스트) ----------
-static const wchar_t* APP_VERSION = L"0.2.2";
+static const wchar_t* APP_VERSION = L"0.2.3";
 static const wchar_t* UPDATE_MANIFEST = L"https://sm-teacher.vercel.app/files/VideoPlayer-latest.json";
 static const UINT WM_UPDATE_RESULT = WM_APP + 3;
 static const UINT WM_UPDATE_PROGRESS = WM_APP + 4;
@@ -98,7 +98,7 @@ static bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, HWND pro
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
-    HINTERNET ses = WinHttpOpen(L"VideoPlayer/0.2.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET ses = WinHttpOpen(L"VideoPlayer/0.2.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;
     WinHttpSetTimeouts(ses, 8000, 8000, 15000, 30000);
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
@@ -125,7 +125,7 @@ static bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, HWND pro
                 out.resize(old + got);
                 if (progressWnd && total > 0) {
                     int pct = (int)std::min<long long>(100, (long long)out.size() * 100 / total);
-                    PostMessageW(progressWnd, WM_UPDATE_PROGRESS, (WPARAM)pct, 0);
+                    PostMessageW(g_main ? g_main : progressWnd, WM_UPDATE_PROGRESS, (WPARAM)pct, 0);
                 }
                 if (out.size() > 200ull * 1024 * 1024) { ok = false; break; }
             }
