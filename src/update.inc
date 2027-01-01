@@ -113,19 +113,22 @@ static bool httpGet(const std::wstring& url, std::vector<uint8_t>& out, HWND pro
             wchar_t cl[64]{}; DWORD clen = sizeof(cl);
             if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, cl, &clen, WINHTTP_NO_HEADER_INDEX))
                 total = _wtoi64(cl);
+            if (total <= 0) total = expectSize;
             ok = true;
+            // 작은 단위로 읽어야 받는 동안 진행 막대가 조금씩 찬다.
+            // QueryDataAvailable이 남은 전체를 한 번에 돌려주면 막대가 끝날 때까지 비어 보일 수 있다.
+            const DWORD chunk = 32 * 1024;
             for (;;) {
-                DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(req, &avail)) { ok = false; break; }
-                if (!avail) break;
                 size_t old = out.size();
-                out.resize(old + avail);
+                out.resize(old + chunk);
                 DWORD got = 0;
-                if (!WinHttpReadData(req, out.data() + old, avail, &got)) { ok = false; break; }
+                if (!WinHttpReadData(req, out.data() + old, chunk, &got)) { ok = false; break; }
                 out.resize(old + got);
+                if (!got) break;
                 if (progressWnd && total > 0) {
                     int pct = (int)std::min<long long>(100, (long long)out.size() * 100 / total);
-                    PostMessageW(g_main ? g_main : progressWnd, WM_UPDATE_PROGRESS, (WPARAM)pct, 0);
+                    HWND target = g_main ? g_main : progressWnd;
+                    PostMessageW(target, WM_UPDATE_PROGRESS, (WPARAM)pct, 0);
                 }
                 if (out.size() > 200ull * 1024 * 1024) { ok = false; break; }
             }
@@ -282,6 +285,10 @@ static void paintUpdate(HWND hwnd) {
             int w = (bar.right - bar.left) * g_updatePercent / 100;
             Gdiplus::SolidBrush fg(gpColor(RGB(0, 122, 255)));
             g.FillRectangle(&fg, (INT)bar.left, (INT)bar.top, w, (INT)(bar.bottom - bar.top));
+            wchar_t pctText[16];
+            wsprintfW(pctText, L"%d%%", g_updatePercent);
+            RECT prc = {S(18), S(112), rc.right - S(18), S(132)};
+            gpText(g, pctText, prc, g_fontSmall, RGB(90, 90, 98));
         }
     }
     layoutUpdateButtons(hwnd);
@@ -511,7 +518,10 @@ static void onUpdateResult(UpdateInfo* info) {
 static void onUpdateProgress(WPARAM wp, LPARAM lp) {
     if (wp != 1000) {
         g_updatePercent = (int)wp;
-        if (g_updateWnd) InvalidateRect(g_updateWnd, nullptr, FALSE);
+        if (g_updateWnd) {
+            InvalidateRect(g_updateWnd, nullptr, FALSE);
+            UpdateWindow(g_updateWnd);
+        }
         return;
     }
     auto* pr = (UpdateProgress*)lp;
