@@ -195,7 +195,7 @@ static void startUpdateCheck(bool manual) {
         std::vector<uint8_t> body;
         if (!httpGet(url, body, nullptr, 0) || body.empty()) {
             info->ok = false;
-            info->error = L"업데이트 정보를 확인할 수 없어요";
+            info->error = L"인터넷 연결을 확인해 주세요";
         } else {
             std::string json(body.begin(), body.end());
             info->version = fromUtf8(jsonString(json, "version").c_str());
@@ -218,16 +218,52 @@ static void layoutUpdateButtons(HWND hwnd) {
     g_updLater = {S(18), y, S(150), y + S(34)};
     g_updNow = {rc.right - S(168), y, rc.right - S(18), y + S(34)};
 }
+static BYTE* g_updBack = nullptr;
+static int g_updBackW = 0, g_updBackH = 0;
+static void captureUpdateBackdrop(int x, int y, int w, int h) {
+    if (g_updBack) { delete[] g_updBack; g_updBack = nullptr; }
+    g_updBackW = w; g_updBackH = h;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY);
+    if (bits) {
+        g_updBack = new BYTE[(size_t)w * h * 4];
+        memcpy(g_updBack, bits, (size_t)w * h * 4);
+    }
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+}
+
 static void paintUpdate(HWND hwnd) {
     PAINTSTRUCT ps; HDC dc0 = BeginPaint(hwnd, &ps);
     RECT rc; GetClientRect(hwnd, &rc);
     HDC dc = CreateCompatibleDC(dc0);
-    HBITMAP bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = rc.right;
+    bi.bmiHeader.biHeight = -rc.bottom;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc0, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HGDIOBJ old = SelectObject(dc, bmp);
     {
         Gdiplus::Graphics g(dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.Clear(gpColor(RGB(246, 246, 248)));
+        g.Clear(gpColor(RGB(255, 255, 255)));
         std::wstring title = g_updateStatus.empty()
             ? (L"새 버전 v" + g_update.version + L" 있음")
             : g_updateStatus;
@@ -261,12 +297,52 @@ static void paintUpdate(HWND hwnd) {
         SelectObject(dc, g_fontBar);
         DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     };
-    bool terminal = g_updateStatus.find(L"실패") != std::wstring::npos || g_updateStatus.find(L"최신") != std::wstring::npos || g_updateStatus.find(L"없어요") != std::wstring::npos;
+    bool terminal = g_updateStatus.find(L"실패") != std::wstring::npos || g_updateStatus.find(L"최신") != std::wstring::npos || g_updateStatus.find(L"없어요") != std::wstring::npos || g_updateStatus.find(L"인터넷") != std::wstring::npos;
     if (terminal) {
         button(g_updNow, L"닫기", true, g_updateHot == 1);
     } else if (!g_updateBusy) {
         button(g_updLater, L"나중에", false, g_updateHot == 2);
         button(g_updNow, L"지금 업데이트", true, g_updateHot == 1);
+    }
+    {
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen border(gpColor(RGB(210, 210, 216)), 1.0f);
+        float rad = (float)S(18);
+        float w = (float)rc.right - 1.0f, h = (float)rc.bottom - 1.0f;
+        Gdiplus::GraphicsPath path;
+        path.AddArc(0.5f, 0.5f, rad * 2, rad * 2, 180, 90);
+        path.AddArc(w - rad * 2, 0.5f, rad * 2, rad * 2, 270, 90);
+        path.AddArc(w - rad * 2, h - rad * 2, rad * 2, rad * 2, 0, 90);
+        path.AddArc(0.5f, h - rad * 2, rad * 2, rad * 2, 90, 90);
+        path.CloseFigure();
+        g.DrawPath(&border, &path);
+    }
+    // 둥근 모서리 바깥에는 뒤에 있던 화면을 그대로 채워 검은 모서리가 보이지 않게 한다.
+    if (bits) {
+        int W = rc.right, H = rc.bottom;
+        float rad = (float)S(18);
+        BYTE* px = (BYTE*)bits;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++, px += 4) {
+                float cx = x + 0.5f, cy = y + 0.5f;
+                float dx = 0, dy = 0;
+                if (cx < rad) dx = rad - cx; else if (cx > W - rad) dx = cx - (W - rad);
+                if (cy < rad) dy = rad - cy; else if (cy > H - rad) dy = cy - (H - rad);
+                float d = sqrtf(dx * dx + dy * dy);
+                float a = 1.0f;
+                if (dx > 0 && dy > 0) a = std::max(0.0f, std::min(1.0f, rad - d + 0.5f));
+                BYTE br = 255, bgc = 255, bb = 255;
+                if (g_updBack && g_updBackW == W && g_updBackH == H) {
+                    BYTE* bp = g_updBack + ((size_t)y * W + x) * 4;
+                    bb = bp[0]; bgc = bp[1]; br = bp[2];
+                }
+                px[0] = (BYTE)(px[0] * a + bb * (1.0f - a));
+                px[1] = (BYTE)(px[1] * a + bgc * (1.0f - a));
+                px[2] = (BYTE)(px[2] * a + br * (1.0f - a));
+                px[3] = 255;
+            }
+        }
     }
     BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -277,6 +353,9 @@ static void paintUpdate(HWND hwnd) {
 static void closeUpdatePrompt() {
     if (g_updateWnd) { DestroyWindow(g_updateWnd); g_updateWnd = nullptr; }
     g_menuOpen = false;
+    if (g_main) {
+        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
 }
 
 static void launchInstallerAndExit(const std::wstring& setup) {
@@ -365,7 +444,7 @@ static LRESULT CALLBACK UpdateProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (inRect(g_updNow, pt.x, pt.y)) {
-            if (g_updateStatus.find(L"실패") != std::wstring::npos || g_updateStatus.find(L"최신") != std::wstring::npos || g_updateStatus.find(L"없어요") != std::wstring::npos)
+            if (g_updateStatus.find(L"실패") != std::wstring::npos || g_updateStatus.find(L"최신") != std::wstring::npos || g_updateStatus.find(L"없어요") != std::wstring::npos || g_updateStatus.find(L"인터넷") != std::wstring::npos)
                 closeUpdatePrompt();
             else if (g_updateStatus.empty()) startUpdateDownload();
         } else if (inRect(g_updLater, pt.x, pt.y) && g_updateStatus.empty()) {
@@ -391,6 +470,7 @@ static void showUpdatePrompt(const std::wstring& status) {
             wc.lpfnWndProc = UpdateProc;
             wc.hInstance = GetModuleHandleW(nullptr);
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = CreateSolidBrush(RGB(246, 246, 248));
             wc.lpszClassName = L"VideoPlayerUpdate";
             RegisterClassW(&wc);
             reg = true;
@@ -399,10 +479,11 @@ static void showUpdatePrompt(const std::wstring& status) {
         int w = S(380), h = S(168);
         int x = mr.left + ((mr.right - mr.left) - w) / 2;
         int y = mr.top + ((mr.bottom - mr.top) - h) / 2;
+        captureUpdateBackdrop(x, y, w, h);
         g_updateWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VideoPlayerUpdate", L"업데이트",
             WS_POPUP | WS_VISIBLE, x, y, w, h, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-        HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, S(22), S(22));
-        SetWindowRgn(g_updateWnd, rgn, TRUE);
+        InvalidateRect(g_updateWnd, nullptr, FALSE);
+        UpdateWindow(g_updateWnd);
     } else {
         ShowWindow(g_updateWnd, SW_SHOW);
         InvalidateRect(g_updateWnd, nullptr, FALSE);
@@ -416,7 +497,7 @@ static void onUpdateResult(UpdateInfo* info) {
     g_update = *info;
     delete info;
     if (!g_update.ok) {
-        if (g_update.manual) showUpdatePrompt(g_update.error.empty() ? L"업데이트 정보를 확인할 수 없어요" : g_update.error);
+        if (g_update.manual) showOsd(L"인터넷 연결을 확인해 주세요");
         return;
     }
     if (g_update.newer) {
@@ -424,7 +505,7 @@ static void onUpdateResult(UpdateInfo* info) {
         if (g_bar) InvalidateRect(g_bar, nullptr, FALSE);
         showUpdatePrompt(L"");
     }
-    else if (g_update.manual) showUpdatePrompt(L"최신 버전이에요");
+    else if (g_update.manual) showOsd(std::wstring(L"최신 버전이에요 (v") + APP_VERSION + L")");
 }
 
 static void onUpdateProgress(WPARAM wp, LPARAM lp) {

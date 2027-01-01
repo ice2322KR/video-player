@@ -7,6 +7,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <shlwapi.h>
 #include <shlobj.h>
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <initializer_list>
 
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -161,6 +163,7 @@ static mpv_render_context* g_render = nullptr;
 static std::vector<std::wstring> g_playlist;
 static int g_index = -1;
 static bool g_loaded = false, g_paused = true, g_muted = false, g_fullscreen = false;
+static bool g_subUserVisible = true;
 static double g_timePos = 0, g_duration = 0, g_volume = 80, g_speed = 1.0;
 static double g_brightness = 0, g_contrast = 0, g_gamma = 0;
 static int g_corner = -1; // 0 좌상 1 우상 2 우하 3 좌하
@@ -203,6 +206,7 @@ static bool g_menuOpen = false;
 static DWORD g_ignoreMouseUntil = 0;
 static int g_barHover = 0, g_barPress = 0;
 static int g_titleHover = 0;
+static bool g_titleUpdateHot = false;
 static bool g_titleHot = false;
 static std::wstring g_osdText;
 static DWORD g_osdUntil = 0;
@@ -236,7 +240,12 @@ static void showBar(bool show = true);
 static void toggleList(bool forceShow = false);
 static void refreshBar();
 static void closeList();
+static void refreshUpdateTooltips();
+static void showUpdateTip(HWND owner, RECT local);
+static void hideUpdateTip();
 static void layoutChildren();
+static void loadExternalSubtitles();
+static void updateSubtitleOverlay();
 static int trafficClusterW();
 static RECT trafficRect(int i);
 static void updateTitle();
@@ -346,7 +355,7 @@ static void seekBy(double sec) {
     if (g_duration > 0) pos = clampd(pos, 0, g_duration);
     else if (pos < 0) pos = 0;
     wchar_t b[80];
-    swprintf(b, 80, L"%+d초 · %s / %s", (int)sec, fmtTime(pos).c_str(), fmtTime(g_duration).c_str());
+    swprintf(b, 80, L"%+d초 · %ls / %ls", (int)sec, fmtTime(pos).c_str(), fmtTime(g_duration).c_str());
     showOsd(b);
     showBar();
 }
@@ -519,6 +528,7 @@ static void layoutChildren() {
     applyBarRegion();
     applyBarRegion();
     if (g_osd && IsWindowVisible(g_osd)) layoutOsd();
+    refreshUpdateTooltips();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -859,9 +869,9 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------- 컨트롤 바 (macOS / Safari 스타일) ----------
-enum { BH_NONE = 0, BH_PREV, BH_PLAY, BH_NEXT, BH_VOLICON, BH_SPEED, BH_ADJUST, BH_CORNER, BH_FULL, BH_SEEK, BH_VOL, BH_CLOSE, BH_MIN };
+enum { BH_NONE = 0, BH_PREV, BH_PLAY, BH_NEXT, BH_VOLICON, BH_SPEED, BH_ADJUST, BH_CORNER, BH_FULL, BH_SEEK, BH_VOL, BH_CLOSE, BH_MIN, BH_UPDATE };
 struct BarLayout {
-    RECT seek, prev, play, next, time, volIcon, vol, speed, adjust, corner, full, closeBtn, minBtn;
+    RECT seek, prev, play, next, time, volIcon, vol, speed, adjust, corner, full, closeBtn, minBtn, update;
 };
 static RECT circleRect(int cx, int cy, int d) { return {cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d}; }
 static BarLayout barLayout(int W) {
@@ -879,10 +889,8 @@ static BarLayout barLayout(int W) {
     L.next = circleRect(x + d / 2, cy, d);
     int rx = W - S(16);
     L.full = circleRect(rx - d / 2, cy, d); rx -= d + S(8);
-    int pillW = S(62), pillH = S(30);
-    L.corner = {rx - pillW, cy - pillH / 2, rx, cy + pillH / 2}; rx -= pillW + S(8);
-    L.adjust = {rx - S(52), cy - pillH / 2, rx, cy + pillH / 2}; rx -= S(52) + S(8);
-    L.speed = {rx - S(58), cy - pillH / 2, rx, cy + pillH / 2}; rx -= S(58) + S(10);
+    L.update = circleRect(rx - d / 2, cy, d); rx -= d + S(14);
+    L.speed = L.adjust = L.corner = {0, 0, 0, 0};
     if (W >= S(720)) {
         L.vol = {rx - S(96), cy - S(9), rx, cy + S(9)}; rx -= S(96) + S(4);
         L.volIcon = circleRect(rx - d / 2, cy, d);
@@ -1030,6 +1038,27 @@ static void drawSlider(HDC dc, RECT r, double frac, COLORREF accent) {
     g.DrawEllipse(&kp, fx - kr, cy - kr, kr * 2, kr * 2);
 }
 
+static void startUpdateCheck(bool manual);
+// 업데이트 확인 버튼: 아래로 향하는 화살표 + 받침 (다운로드 모양)
+static void drawUpdateGlyph(Gdiplus::Graphics& g, RECT r, COLORREF c) {
+    float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f;
+    float s = (r.right - r.left) * 0.22f;
+    Gdiplus::Pen pen(gpColor(c), std::max(1.5f, s * 0.26f));
+    pen.SetStartCap(Gdiplus::LineCapRound); pen.SetEndCap(Gdiplus::LineCapRound); pen.SetLineJoin(Gdiplus::LineJoinRound);
+    g.DrawLine(&pen, cx, cy - s * 1.25f, cx, cy + s * 0.45f);
+    g.DrawLine(&pen, cx - s * 0.75f, cy - s * 0.25f, cx, cy + s * 0.5f);
+    g.DrawLine(&pen, cx + s * 0.75f, cy - s * 0.25f, cx, cy + s * 0.5f);
+    Gdiplus::PointF tray[4] = {{cx - s * 1.15f, cy + s * 0.55f}, {cx - s * 1.15f, cy + s * 1.25f}, {cx + s * 1.15f, cy + s * 1.25f}, {cx + s * 1.15f, cy + s * 0.55f}};
+    g.DrawLines(&pen, tray, 4);
+}
+static void drawUpdateDot(Gdiplus::Graphics& g, RECT r) {
+    float d = (float)S(9);
+    float x = r.right - d * 0.9f, y = (float)r.top - d * 0.1f;
+    Gdiplus::SolidBrush ring(gpColor(RGB(246, 246, 248)));
+    g.FillEllipse(&ring, x - 1.5f, y - 1.5f, d + 3, d + 3);
+    Gdiplus::SolidBrush dot(gpColor(RGB(255, 59, 48)));
+    g.FillEllipse(&dot, x, y, d, d);
+}
 static void paintBar(HWND hwnd) {
     PAINTSTRUCT ps;
     HDC dc0 = BeginPaint(hwnd, &ps);
@@ -1059,11 +1088,6 @@ static void paintBar(HWND hwnd) {
         std::wstring fname;
         if (g_index >= 0 && g_index < (int)g_playlist.size()) fname = nameOf(g_playlist[g_index]);
         gpText(g, fname, rt, g_fontBarSmall, sub, 2);
-        if (g_updateAvailable) {
-            float bx = (float)(W - S(18)), by = (float)S(12);
-            Gdiplus::SolidBrush bb(gpColor(RGB(255, 59, 48)));
-            g.FillEllipse(&bb, bx - S(5), by - S(5), (float)S(10), (float)S(10));
-        }
 
         COLORREF base = RGB(234, 234, 238);
         gpFillCircle(g, L.prev, buttonFill(BH_PREV, base));
@@ -1079,16 +1103,9 @@ static void paintBar(HWND hwnd) {
         drawSpeakerGlyph(g, L.volIcon, g_muted || g_volume <= 0, ink);
         if (L.vol.right > L.vol.left) drawSlider(dc, L.vol, g_muted ? 0 : g_volume / 130.0, RGB(120, 120, 128));
 
-        auto pill = [&](RECT r, int id, const std::wstring& text, bool active) {
-            COLORREF fill = active ? RGB(0, 122, 255) : buttonFill(id, base);
-            if (active && g_barHover == id) fill = RGB(20, 134, 255);
-            gpFillRound(g, r, (float)(r.bottom - r.top) / 2, fill);
-            gpText(g, text, r, g_fontBarSmall, active ? RGB(255, 255, 255) : ink);
-        };
-        std::wstring spd = std::fabs(g_speed - 1.0) < 0.001 ? std::wstring(L"속도") : speedText(g_speed);
-        pill(L.speed, BH_SPEED, spd, std::fabs(g_speed - 1.0) >= 0.001);
-        pill(L.adjust, BH_ADJUST, L"명암", g_panelVisible);
-        pill(L.corner, BH_CORNER, L"귀퉁이", g_cornerMode);
+        gpFillCircle(g, L.update, buttonFill(BH_UPDATE, base));
+        drawUpdateGlyph(g, L.update, ink);
+        if (g_updateAvailable) drawUpdateDot(g, L.update);
         gpFillCircle(g, L.full, buttonFill(BH_FULL, base));
         drawFullGlyph(g, L.full, g_fullscreen, ink);
     }
@@ -1114,9 +1131,7 @@ static int barHitTest(int x, int y, int W) {
     if (inCircle(L.next, x, y)) return BH_NEXT;
     if (inCircle(L.volIcon, x, y)) return BH_VOLICON;
     if (inCircle(L.full, x, y)) return BH_FULL;
-    if (inRect(L.speed, x, y)) return BH_SPEED;
-    if (inRect(L.adjust, x, y)) return BH_ADJUST;
-    if (inRect(L.corner, x, y)) return BH_CORNER;
+    if (inCircle(L.update, x, y)) return BH_UPDATE;
     return BH_NONE;
 }
 static void barSeekTo(int x, int W) {
@@ -1147,6 +1162,8 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else {
             int h = barHitTest(x, y, W);
             if (h != g_barHover) { g_barHover = h; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (h == BH_UPDATE) { RECT rc; GetClientRect(hwnd, &rc); showUpdateTip(hwnd, barLayout(rc.right).update); }
+            else hideUpdateTip();
         }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
@@ -1154,6 +1171,7 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
         g_barHover = 0;
+        hideUpdateTip();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -1182,10 +1200,8 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case BH_PREV: playNext(-1); break;
             case BH_NEXT: playNext(1); break;
             case BH_VOLICON: g_muted = !g_muted; mpvSetFlag("mute", g_muted ? 1 : 0); showOsd(g_muted ? L"음소거" : L"소리 켜짐"); break;
-            case BH_SPEED: showSpeedMenu(hwnd); break;
-            case BH_ADJUST: togglePanel(); break;
-            case BH_CORNER: moveToCorner(); break;
             case BH_FULL: setFullscreen(!g_fullscreen); break;
+            case BH_UPDATE: startUpdateCheck(true); break;
             }
         }
         g_lastMouse = GetTickCount();
@@ -1659,6 +1675,75 @@ static int trafficHit(int x, int y) {
     }
     return 0;
 }
+static RECT titleUpdateRect() {
+    RECT rc = {};
+    if (g_title) GetClientRect(g_title, &rc);
+    int d = S(26);
+    int clusterLeft = rc.right - trafficClusterW();
+    int right = clusterLeft - S(6);
+    int cy = TITLE_H / 2;
+    return {right - d, cy - d / 2, right, cy + d / 2};
+}
+
+
+static HWND g_tipWnd = nullptr;
+static void hideUpdateTip() {
+    if (g_tipWnd && IsWindowVisible(g_tipWnd)) ShowWindow(g_tipWnd, SW_HIDE);
+}
+static LRESULT CALLBACK TipProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc0 = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HDC dc = CreateCompatibleDC(dc0);
+        HBITMAP bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(dc, bmp);
+        {
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.Clear(gpColor(RGB(40, 40, 46)));
+            RECT tr = {0, 0, rc.right, rc.bottom};
+            gpText(g, L"업데이트 확인", tr, g_fontBarSmall, RGB(255, 255, 255));
+        }
+        BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void showUpdateTip(HWND owner, RECT local) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = TipProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"VideoPlayerTip";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    if (!g_tipWnd) {
+        g_tipWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"VideoPlayerTip", L"",
+            WS_POPUP, 0, 0, 10, 10, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    }
+    POINT pt = {local.left, local.bottom + S(4)};
+    ClientToScreen(owner, &pt);
+    int w = S(92), h = S(26);
+    int x = pt.x + (local.right - local.left) / 2 - w / 2;
+    int y = pt.y;
+    RECT wr; GetWindowRect(g_main, &wr);
+    if (y + h > wr.bottom - S(4)) {
+        POINT above = {local.left, local.top - S(4)};
+        ClientToScreen(owner, &above);
+        y = above.y - h;
+    }
+    if (x + w > wr.right - S(4)) x = wr.right - S(4) - w;
+    if (x < wr.left + S(4)) x = wr.left + S(4);
+    SetWindowPos(g_tipWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_tipWnd, nullptr, FALSE);
+}
+static void refreshUpdateTooltips() {}
+
 static void paintTitle(HWND hwnd) {
     PAINTSTRUCT ps;
     HDC dc0 = BeginPaint(hwnd, &ps);
@@ -1714,6 +1799,10 @@ static void paintTitle(HWND hwnd) {
         if (!playbackChrome()) {
             RECT tr = {S(90), 0, W - S(90), H};
             gpText(g, L"간단재생기", tr, g_fontBarSmall, active ? RGB(60, 60, 66) : RGB(150, 150, 156));
+            RECT ub = titleUpdateRect();
+            gpFillCircle(g, ub, g_titleUpdateHot ? RGB(226, 226, 232) : RGB(236, 236, 240));
+            drawUpdateGlyph(g, ub, RGB(60, 60, 66));
+            if (g_updateAvailable) drawUpdateDot(g, ub);
         }
     }
     BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
@@ -1729,16 +1818,25 @@ static LRESULT CALLBACK TitleProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (cursorMoved()) showBar();
         bool hot = true;
         if (hot != g_titleHot) { g_titleHot = hot; InvalidateRect(hwnd, nullptr, FALSE); }
+        {
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            bool uh = !playbackChrome() && inRect(titleUpdateRect(), x, y);
+            if (uh != g_titleUpdateHot) { g_titleUpdateHot = uh; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (uh) showUpdateTip(hwnd, titleUpdateRect()); else hideUpdateTip();
+        }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
         return 0;
     }
     case WM_MOUSELEAVE:
         g_titleHot = false;
+        g_titleUpdateHot = false;
+        hideUpdateTip();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if (!playbackChrome() && inRect(titleUpdateRect(), x, y)) { startUpdateCheck(true); return 0; }
         int hit = trafficHit(x, y);
         if (hit == 1) { ShowWindow(g_main, SW_MINIMIZE); return 0; }
         if (hit == 2) { ShowWindow(g_main, IsZoomed(g_main) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
@@ -1888,6 +1986,9 @@ static void openDialog() {
     SetFocus(g_main);
     showBar();
 }
+static void drawSubtitleGL(int w, int h);
+static std::wstring subtitleDisplayText();
+static void ensureSubtitleSelected();
 static void renderFrame() {
     if (!g_render || !g_glrc) return;
     wglMakeCurrent(g_dc, g_glrc);
@@ -1908,6 +2009,7 @@ static void renderFrame() {
         {0, nullptr},
     };
     p_mpv_render_context_render(g_render, params);
+    drawSubtitleGL(w, h);
     SwapBuffers(g_dc);
     p_mpv_render_context_report_swap(g_render);
 }
@@ -1930,6 +2032,8 @@ static void pollMpv() {
             refreshNowPlaying();
             g_lastMouse = GetTickCount();
             layoutChildren();
+            loadExternalSubtitles();
+            ensureSubtitleSelected();
         }
     }
     g_timePos = mpvGetDouble("time-pos", g_timePos);
@@ -1942,6 +2046,337 @@ static void pollMpv() {
         InvalidateRect(g_bar, nullptr, FALSE);
     }
 }
+
+// ---------- 자막 ----------
+struct SubTrack { long long id; std::wstring label; bool selected; bool external; std::wstring file; };
+static bool isSubtitleFile(const std::wstring& p) {
+    std::wstring e = lowerExt(p);
+    return e == L"srt" || e == L"smi" || e == L"sami" || e == L"ass" || e == L"ssa" || e == L"vtt" || e == L"sub";
+}
+static std::wstring stemOf(const std::wstring& name) {
+    size_t dot = name.find_last_of(L'.');
+    return dot == std::wstring::npos ? name : name.substr(0, dot);
+}
+static std::wstring lowerW(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+static std::vector<SubTrack> subtitleTracks() {
+    std::vector<SubTrack> out;
+    long long n = mpvGetInt64("track-list/count", 0);
+    for (long long i = 0; i < n; i++) {
+        std::string base = "track-list/" + std::to_string(i);
+        if (mpvGetString((base + "/type").c_str()) != L"sub") continue;
+        SubTrack t;
+        t.id = mpvGetInt64((base + "/id").c_str(), 0);
+        t.selected = mpvGetFlag((base + "/selected").c_str(), 0) != 0;
+        t.external = mpvGetFlag((base + "/external").c_str(), 0) != 0;
+        t.file = mpvGetString((base + "/external-filename").c_str());
+        std::wstring lang = mpvGetString((base + "/lang").c_str());
+        std::wstring title = mpvGetString((base + "/title").c_str());
+        std::wstring label;
+        if (t.external && !t.file.empty()) label = nameOf(t.file);
+        else {
+            label = L"내장 자막 " + std::to_wstring(t.id);
+            if (!lang.empty()) label += L" (" + lang + L")";
+            if (!title.empty()) label += L" " + title;
+        }
+        t.label = label;
+        out.push_back(t);
+    }
+    return out;
+}
+// 같은 폴더의 같은 이름 자막(name.srt, name.ko.srt 등)을 불러온다. mpv가 이미 불러온 것은 건너뛴다.
+static void loadExternalSubtitles() {
+    if (!g_loaded || g_index < 0 || g_index >= (int)g_playlist.size() || g_audioMode) return;
+    const std::wstring media = g_playlist[g_index];
+    std::wstring dir = dirOf(media);
+    std::wstring stem = lowerW(stemOf(nameOf(media)));
+    if (stem.empty()) return;
+    auto existing = subtitleTracks();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(joinPath(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> found;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (!isSubtitleFile(name)) continue;
+        std::wstring low = lowerW(name);
+        if (low.rfind(stem, 0) != 0) continue;
+        wchar_t next = low.size() > stem.size() ? low[stem.size()] : 0;
+        if (next != L'.') continue; // "name2.srt" 같은 다른 파일은 제외
+        bool dup = false;
+        for (auto& t : existing) if (t.external && lowerW(nameOf(t.file)) == low) dup = true;
+        if (!dup) found.push_back(joinPath(dir, name));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(found.begin(), found.end(), [](const std::wstring& a, const std::wstring& b) { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; });
+    bool first = existing.empty();
+    for (auto& f : found) {
+        std::string u = toUtf8(f);
+        const char* flag = first ? "select" : "auto";
+        const char* args[] = {"sub-add", u.c_str(), flag, nullptr};
+        int rc = p_mpv_command(g_mpv, args);
+        first = false;
+    }
+}
+static bool subtitlesVisible() { return g_subUserVisible; }
+static void toggleSubtitles() {
+    auto tracks = subtitleTracks();
+    if (tracks.empty()) { showOsd(L"자막 없음"); return; }
+    bool on = subtitlesVisible();
+    g_subUserVisible = !on;
+    showOsd(on ? L"자막 끔" : L"자막 켬");
+}
+// S: 다음 자막 트랙으로, 마지막 다음에는 자막 끔, 그다음 첫 트랙
+static void cycleSubtitles() {
+    auto tracks = subtitleTracks();
+    if (tracks.empty()) { showOsd(L"자막 없음"); return; }
+    if (!subtitlesVisible()) {
+        g_subUserVisible = true;
+        std::string id = std::to_string(tracks[0].id);
+        const char* args[] = {"set", "sid", id.c_str(), nullptr};
+        p_mpv_command(g_mpv, args);
+        showOsd(L"자막: " + tracks[0].label);
+        return;
+    }
+    int cur = -1;
+    for (int i = 0; i < (int)tracks.size(); i++) if (tracks[i].selected) cur = i;
+    if (cur + 1 < (int)tracks.size()) {
+        std::string id = std::to_string(tracks[cur + 1].id);
+        const char* args[] = {"set", "sid", id.c_str(), nullptr};
+        p_mpv_command(g_mpv, args);
+        showOsd(L"자막: " + tracks[cur + 1].label);
+    } else {
+        g_subUserVisible = false;
+        showOsd(L"자막 끔");
+    }
+}
+static void selectSubtitle(long long id) {
+    g_subUserVisible = true;
+    std::string s = std::to_string(id);
+    const char* args[] = {"set", "sid", s.c_str(), nullptr};
+    p_mpv_command(g_mpv, args);
+}
+static void ensureSubtitleSelected() {
+    if (!g_loaded || g_audioMode) return;
+    auto tracks = subtitleTracks();
+    if (tracks.empty()) return;
+    for (auto& t : tracks) if (t.selected) return;
+    selectSubtitle(tracks[0].id);
+}
+static bool loadDroppedSubtitle(const std::wstring& path) {
+    if (!g_loaded) { showOsd(L"먼저 영상을 열어 주세요"); return false; }
+    std::string u = toUtf8(path);
+    const char* args[] = {"sub-add", u.c_str(), "select", nullptr};
+    if (p_mpv_command(g_mpv, args) < 0) { showOsd(L"자막을 불러오지 못했어요"); return false; }
+    g_subUserVisible = true;
+    showOsd(L"자막 불러옴: " + nameOf(path));
+    return true;
+}
+
+
+
+static GLuint g_subTex = 0;
+static int g_subTexW = 0, g_subTexH = 0;
+static std::wstring g_subTexText;
+static void rebuildSubtitleTexture(const std::wstring& text, int W, int H) {
+    if (g_subTex && text == g_subTexText && W == g_subTexW && H == g_subTexH) return;
+    g_subTexText = text; g_subTexW = W; g_subTexH = H;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    if (bits) memset(bits, 0, (size_t)W * H * 4);
+    {
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        Gdiplus::FontFamily ff(L"Malgun Gothic");
+        Gdiplus::FontFamily fallback(L"NanumGothic");
+        const Gdiplus::FontFamily* fam = ff.IsAvailable() ? &ff : (fallback.IsAvailable() ? &fallback : Gdiplus::FontFamily::GenericSansSerif());
+        float px = (float)std::max(S(18), (int)(H * 0.62f));
+        Gdiplus::StringFormat fmt;
+        fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::GraphicsPath path;
+        Gdiplus::RectF layout(0, 0, (float)W, (float)H);
+        path.AddString(text.c_str(), -1, fam, Gdiplus::FontStyleBold, px, layout, &fmt);
+        Gdiplus::Pen outline(Gdiplus::Color(235, 0, 0, 0), std::max(2.0f, px * 0.11f));
+        outline.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPath(&outline, &path);
+        Gdiplus::SolidBrush fill(Gdiplus::Color(255, 255, 255, 255));
+        g.FillPath(&fill, &path);
+    }
+    if (!g_subTex) glGenTextures(1, &g_subTex);
+    glBindTexture(GL_TEXTURE_2D, g_subTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, 0x80E1 /*GL_BGRA*/, GL_UNSIGNED_BYTE, bits);
+    SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(nullptr, screen);
+}
+static void drawSubtitleGL(int w, int h) {
+    std::wstring text = subtitleDisplayText();
+    if (text.empty() || w < 8 || h < 8) return;
+    int lines = 1 + (int)std::count(text.begin(), text.end(), L'\n');
+    int lineH = std::max(S(26), h / 13);
+    int th = lineH * lines + S(8);
+    int tw = std::max(8, w - S(40));
+    int marginBottom = (g_barVisible && !g_fullscreen) ? BAR_H + S(BAR_MARGIN) + S(14) : std::max(S(18), h / 18);
+    if (g_fullscreen) marginBottom = std::max(S(30), h / 14);
+    rebuildSubtitleTexture(text, tw, th);
+    if (!g_subTex) return;
+    float x0 = (float)S(20);
+    float y0 = (float)marginBottom; // bottom-left origin
+    float x1 = x0 + tw;
+    float y1 = y0 + th;
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_TEXTURE_BIT | GL_CURRENT_BIT);
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+    glOrtho(0, w, 0, h, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBindTexture(GL_TEXTURE_2D, g_subTex);
+    glColor4f(1, 1, 1, 1);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); glVertex2f(x0, y0);
+    glTexCoord2f(1, 1); glVertex2f(x1, y0);
+    glTexCoord2f(1, 0); glVertex2f(x1, y1);
+    glTexCoord2f(0, 0); glVertex2f(x0, y1);
+    glEnd();
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopAttrib();
+}
+
+// ---------- 자막 표시 (libmpv 렌더 API가 OSD/자막을 그리지 않는 환경을 위해 직접 그림) ----------
+static HWND g_subWnd = nullptr;
+static std::wstring g_subShown;
+static HFONT g_subFont = nullptr;
+static const COLORREF SUB_KEY = RGB(1, 1, 1);
+static std::wstring subtitleDisplayText() {
+    if (!g_loaded || g_audioMode) return L"";
+    if (!g_subUserVisible) return L"";
+    std::wstring s = mpvGetString("sub-text");
+    while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ')) s.pop_back();
+    return s;
+}
+static void renderSubtitleLayer(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = std::max(1, (int)rc.right), H = std::max(1, (int)rc.bottom);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    if (bits) memset(bits, 0, (size_t)W * H * 4);
+    {
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        Gdiplus::FontFamily ff(L"Malgun Gothic");
+        Gdiplus::FontFamily fallback(L"NanumGothic");
+        const Gdiplus::FontFamily* fam = ff.IsAvailable() ? &ff : (fallback.IsAvailable() ? &fallback : Gdiplus::FontFamily::GenericSansSerif());
+        float px = (float)std::max(S(18), (int)(H * 0.62f));
+        Gdiplus::StringFormat fmt;
+        fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::GraphicsPath path;
+        Gdiplus::RectF layout(0, 0, (float)W, (float)H);
+        path.AddString(g_subShown.c_str(), -1, fam, Gdiplus::FontStyleBold, px, layout, &fmt);
+        Gdiplus::Pen outline(Gdiplus::Color(235, 0, 0, 0), std::max(2.0f, px * 0.11f));
+        outline.SetLineJoin(Gdiplus::LineJoinRound);
+        g.DrawPath(&outline, &path);
+        Gdiplus::SolidBrush fill(Gdiplus::Color(255, 255, 255, 255));
+        g.FillPath(&fill, &path);
+    }
+    // GDI+는 알파를 미리 곱하지 않으므로 UpdateLayeredWindow용으로 프리멀티플라이
+    if (bits) {
+        BYTE* p = (BYTE*)bits;
+        for (int i = 0; i < W * H; i++, p += 4) {
+            BYTE a = p[3];
+            p[0] = (BYTE)(p[0] * a / 255);
+            p[1] = (BYTE)(p[1] * a / 255);
+            p[2] = (BYTE)(p[2] * a / 255);
+        }
+    }
+    POINT src = {0, 0};
+    SIZE sz = {W, H};
+    RECT wr; GetWindowRect(hwnd, &wr);
+    POINT dst = {wr.left, wr.top};
+    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(hwnd, screen, &dst, &sz, dc, &src, 0, &bf, ULW_ALPHA);
+    SelectObject(dc, ob); DeleteObject(bmp); DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+}
+static LRESULT CALLBACK SubProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); renderSubtitleLayer(hwnd); return 0; }
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void updateSubtitleOverlay() {
+    if (!g_main) return;
+    if (!g_subWnd) {
+        static bool reg = false;
+        if (!reg) {
+            WNDCLASSW wc = {};
+            wc.lpfnWndProc = SubProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = L"VideoPlayerSubtitle";
+            RegisterClassW(&wc);
+            reg = true;
+        }
+        g_subWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            L"VideoPlayerSubtitle", L"", WS_POPUP, 0, 0, 10, 10, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+        }
+    std::wstring text = subtitleDisplayText();
+    bool visibleMain = IsWindowVisible(g_main) && !IsIconic(g_main);
+    if (text.empty() || !visibleMain) {
+        if (IsWindowVisible(g_subWnd)) ShowWindow(g_subWnd, SW_HIDE);
+        g_subShown = text;
+        return;
+    }
+    RECT wr; GetWindowRect(g_main, &wr);
+    int W = wr.right - wr.left, H = wr.bottom - wr.top;
+    int lines = 1 + (int)std::count(text.begin(), text.end(), L'\n');
+    int lineH = std::max(S(26), H / 13);
+    int h = lineH * lines + S(8);
+    int marginBottom = (g_barVisible && !g_fullscreen) ? BAR_H + S(BAR_MARGIN) + S(14) : std::max(S(18), H / 18);
+    if (g_fullscreen) marginBottom = std::max(S(30), H / 14);
+    int x = wr.left + S(20), y = wr.bottom - marginBottom - h;
+    bool changed = text != g_subShown;
+    g_subShown = text;
+    if (g_subWnd && IsWindowVisible(g_subWnd)) ShowWindow(g_subWnd, SW_HIDE);
+    (void)x; (void)y; (void)h;
+    if (changed) InvalidateRect(g_main, nullptr, FALSE);
+}
+
 #include "update.inc"
 
 
@@ -1949,6 +2384,12 @@ static const UINT IDM_CTX_LIST = 0x1F20;
 static const UINT IDM_CTX_GUIDE = 0x1F21;
 static const UINT IDM_CTX_UPDATE = 0x1F22;
 static const UINT IDM_CTX_VERSION = 0x1F23;
+static const UINT IDM_CTX_ADJUST = 0x1F24;
+static const UINT IDM_CTX_SUB_TOGGLE = 0x1F25;
+static const UINT IDM_CTX_SPEED_BASE = 0x1F40;   // + speed index
+static const UINT IDM_CTX_QUAD_BASE = 0x1F60;    // + 0..3
+static const UINT IDM_CTX_SUB_BASE = 0x1F70;     // + track index
+static void showSpeedMenu(HWND hwnd);
 static void openFeatureGuide() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -1977,8 +2418,39 @@ static void openFeatureGuide() {
 static void showContextMenu(HWND hwnd) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_CTX_LIST, g_listVisible ? L"파일 목록 닫기" : L"파일 목록");
-    AppendMenuW(m, MF_STRING, IDM_CTX_GUIDE, L"기능 안내");
+
+    HMENU sp = CreatePopupMenu();
+    for (int i = 0; i < kSpeedCount; i++) {
+        UINT flags = MF_STRING | (std::fabs(kSpeeds[i] - g_speed) < 0.001 ? MF_CHECKED : 0);
+        AppendMenuW(sp, flags, IDM_CTX_SPEED_BASE + i, speedText(kSpeeds[i]).c_str());
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sp, L"재생 속도 (C / X / Z)");
+    AppendMenuW(m, MF_STRING | (g_panelVisible ? MF_CHECKED : 0), IDM_CTX_ADJUST, L"명암 조절");
+    HMENU qd = CreatePopupMenu();
+    const wchar_t* qn[4] = {L"1  왼쪽 위", L"2  왼쪽 아래", L"3  오른쪽 위", L"4  오른쪽 아래"};
+    for (int i = 0; i < 4; i++) {
+        UINT flags = MF_STRING | ((g_cornerMode && g_corner == i) ? MF_CHECKED : 0);
+        AppendMenuW(qd, flags, IDM_CTX_QUAD_BASE + i, qn[i]);
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)qd, L"화면 4분할 (1 / 2 / 3 / 4)");
+
+    auto tracks = subtitleTracks();
+    HMENU sb = CreatePopupMenu();
+    bool vis = subtitlesVisible();
+    AppendMenuW(sb, MF_STRING | (vis ? MF_CHECKED : 0), IDM_CTX_SUB_TOGGLE, L"자막 표시 (Ctrl+S)");
+    if (tracks.empty()) {
+        AppendMenuW(sb, MF_STRING | MF_GRAYED, 0, L"자막 없음");
+    } else {
+        AppendMenuW(sb, MF_SEPARATOR, 0, nullptr);
+        for (int i = 0; i < (int)tracks.size() && i < 32; i++) {
+            UINT flags = MF_STRING | ((vis && tracks[i].selected) ? MF_CHECKED : 0);
+            AppendMenuW(sb, flags, IDM_CTX_SUB_BASE + i, tracks[i].label.c_str());
+        }
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sb, L"자막 (S)");
+
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_CTX_GUIDE, L"기능 안내");
     AppendMenuW(m, MF_STRING, IDM_CTX_UPDATE, g_updateAvailable ? L"업데이트 확인  ● 새 버전 있음" : L"업데이트 확인");
     AppendMenuW(m, MF_STRING, IDM_CTX_VERSION, L"버전 정보 (v0.2.2)");
     POINT pt; GetCursorPos(&pt);
@@ -1993,6 +2465,11 @@ static void showContextMenu(HWND hwnd) {
     else if (cmd == (int)IDM_CTX_VERSION) {
         MessageBoxW(g_main, L"간단재생기 v0.2.2\n상명고 장인균 제작", L"버전 정보", MB_OK | MB_ICONINFORMATION);
     }
+    else if (cmd == (int)IDM_CTX_ADJUST) togglePanel();
+    else if (cmd == (int)IDM_CTX_SUB_TOGGLE) toggleSubtitles();
+    else if (cmd >= (int)IDM_CTX_SPEED_BASE && cmd < (int)IDM_CTX_SPEED_BASE + kSpeedCount) setSpeed(kSpeeds[cmd - IDM_CTX_SPEED_BASE]);
+    else if (cmd >= (int)IDM_CTX_QUAD_BASE && cmd < (int)IDM_CTX_QUAD_BASE + 4) placeInQuadrant(cmd - IDM_CTX_QUAD_BASE);
+    else if (cmd >= (int)IDM_CTX_SUB_BASE && cmd < (int)IDM_CTX_SUB_BASE + (int)tracks.size()) selectSubtitle(tracks[cmd - IDM_CTX_SUB_BASE].id);
     SetFocus(g_main);
 }
 
@@ -2086,8 +2563,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mm->ptMinTrackSize.y = S(340);
         break;
     }
+    case WM_MOVE:
+        updateSubtitleOverlay();
+        break;
     case WM_SIZE:
         layoutChildren();
+        updateSubtitleOverlay();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_MOUSEMOVE:
@@ -2121,8 +2602,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
-        wchar_t path[MAX_PATH];
-        if (DragQueryFileW(drop, 0, path, MAX_PATH)) openFile(path);
+        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        std::wstring media;
+        std::vector<std::wstring> subsDropped;
+        for (UINT i = 0; i < n; i++) {
+            wchar_t path[MAX_PATH];
+            if (!DragQueryFileW(drop, i, path, MAX_PATH)) continue;
+            if (isSubtitleFile(path)) subsDropped.push_back(path);
+            else if (media.empty()) media = path;
+        }
+        if (!media.empty()) openFile(media);
+        for (auto& s : subsDropped) loadDroppedSubtitle(s);
         DragFinish(drop);
         return 0;
     }
@@ -2131,6 +2621,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             pollMpv();
             noteCursorActivity();
             tickOsd();
+            updateSubtitleOverlay();
             if (shouldKeepBar()) {
                 if (!g_barVisible) showBar(true);
                 if (g_paused || !g_loaded || g_listVisible || g_panelVisible || g_menuOpen || g_dialogOpen || g_dragMode)
@@ -2165,6 +2656,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'X': stepSpeed(-1); break;
         case 'Z': setSpeed(1.0); break;
         case 'P': captureFrame(); break;
+        case 'S': if (ctrl) toggleSubtitles(); else cycleSubtitles(); break;
         case 'O': if (ctrl) openDialog(); break;
         case 'L': toggleList(); break;
         case VK_BACK: if (g_listVisible) goParentList(); break;
@@ -2327,6 +2819,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         0, 0, 960, TITLE_H, g_main, nullptr, inst, nullptr);
     g_osd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, L"VideoPlayerOsd", L"", WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, 200, 52, g_main, nullptr, inst, nullptr);
+    { INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_WIN95_CLASSES}; InitCommonControlsEx(&icc); refreshUpdateTooltips(); }
     SetLayeredWindowAttributes(g_osd, 0, 235, LWA_ALPHA);
     {
         DWORD pref = 2; // DWMWCP_ROUND
@@ -2359,6 +2852,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     p_mpv_set_option_string(g_mpv, "audio-pitch-correction", "yes");
     p_mpv_set_option_string(g_mpv, "screenshot-format", "png");
     p_mpv_set_option_string(g_mpv, "audio-display", "no");
+    // 자막: 같은 이름 외부 자막 자동 로드, 한글(CP949/EUC-KR) 자동 판별, 맑은 고딕 + 외곽선
+    p_mpv_set_option_string(g_mpv, "sub-auto", "fuzzy");
+    p_mpv_set_option_string(g_mpv, "sub-codepage", "auto");
+    p_mpv_set_option_string(g_mpv, "sub-font", "Malgun Gothic");
+    p_mpv_set_option_string(g_mpv, "sub-bold", "yes");
+    p_mpv_set_option_string(g_mpv, "sub-border-style", "outline-and-shadow");
+    p_mpv_set_option_string(g_mpv, "sub-border-size", "2.4");
+    p_mpv_set_option_string(g_mpv, "sub-shadow-offset", "0");
+    p_mpv_set_option_string(g_mpv, "sub-color", "#FFFFFFFF");
+    p_mpv_set_option_string(g_mpv, "sub-border-color", "#E0000000");
+    p_mpv_set_option_string(g_mpv, "sub-visibility", "no");
+    p_mpv_set_option_string(g_mpv, "sub-ass-override", "force");
+    p_mpv_set_option_string(g_mpv, "sub-opacity", "0");
     if (p_mpv_initialize(g_mpv) < 0) {
         MessageBoxW(nullptr, L"mpv 초기화에 실패했습니다.", L"Video Player", MB_OK | MB_ICONERROR);
         return 1;
