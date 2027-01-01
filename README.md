@@ -1,4 +1,4 @@
-# 간단재생기 (Video Player) 0.2.0
+# 간단재생기 (Video Player) 0.2.1
 
 작고 빠른 Windows 동영상·음악 플레이어입니다. C++ Win32 네이티브 앱에 mpv 엔진(libmpv)을 얹어,
 MP4·MKV·AVI·MOV·WebM·HEVC 등 동영상과 MP3·M4A·AAC·FLAC·WAV·OGG·OPUS·WMA 음악을 코덱 설치 없이 재생합니다.
@@ -9,6 +9,8 @@ MP4·MKV·AVI·MOV·WebM·HEVC 등 동영상과 MP3·M4A·AAC·FLAC·WAV·OGG·O
 - [Releases](../../releases)의 **VideoPlayer-Setup.exe**(설치)와 **VideoPlayer-portable.zip**(무설치)
 
 ## 이번 버전
+
+- 0.2.1: 0.2.0 설치 파일의 끝 4바이트(NSIS 무결성 검사값)가 잘못 기록되어 "Installer integrity check has failed"가 나던 문제를 고쳤습니다. 설치 파일을 만든 뒤 이 검사값을 다시 확인합니다.
 
 - 음악 파일 재생. 음악만 있는 파일은 검은 화면 대신 앨범 아트(없으면 기본 그림)와 제목·아티스트·앨범을 보여 줍니다.
 - macOS 스타일 창: 왼쪽 위 빨강·노랑·초록 원형 버튼, 둥근 밝은 컨트롤 바, 원형 재생/일시정지 버튼.

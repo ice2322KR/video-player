@@ -42,7 +42,7 @@ jobs:
           echo VS=%VS%
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat"
           rc /nologo /fo dist\app.res src\app.rc
-          cl /nologo /O2 /MT /std:c++17 /utf-8 /EHsc /W3 src\main.cpp dist\app.res /Fe:dist\VideoPlayer.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:app.manifest user32.lib gdi32.lib shell32.lib comdlg32.lib opengl32.lib dwmapi.lib shlwapi.lib ole32.lib gdiplus.lib msimg32.lib uuid.lib winhttp.lib bcrypt.lib
+          cl /nologo /O2 /MT /std:c++17 /utf-8 /EHsc /W3 src\main.cpp dist\app.res /Fe:dist\VideoPlayer.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:app.manifest user32.lib gdi32.lib shell32.lib comdlg32.lib opengl32.lib dwmapi.lib shlwapi.lib ole32.lib gdiplus.lib msimg32.lib uuid.lib winhttp.lib bcrypt.lib advapi32.lib
 
       - name: Install NSIS
         shell: pwsh
@@ -52,6 +52,9 @@ jobs:
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          python tools\check_nsis_crc.py dist\VideoPlayer-Setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "NSIS integrity CRC check failed" }
           Compress-Archive -Path dist\VideoPlayer.exe, dist\libmpv-2.dll -DestinationPath dist\VideoPlayer-portable.zip -Force
           Get-ChildItem dist | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
@@ -67,8 +70,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: 간단재생기 v0.2.0
+          tag_name: v0.2.1
+          name: 간단재생기 v0.2.1
           body: |
             음악 파일 재생, macOS 스타일 UI, 폴더 재생목록, 화면 캡처, 온라인 자동 업데이트 버전입니다.
             - VideoPlayer-Setup.exe: 설치 버전
