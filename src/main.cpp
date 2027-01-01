@@ -209,6 +209,7 @@ static int g_barHover = 0, g_barPress = 0;
 static int g_titleHover = 0;
 static bool g_titleUpdateHot = false;
 static bool g_titleHot = false;
+static int g_titleHotIndex = 0; // 1 최소화, 2 최대화, 3 닫기. 마우스 아래 원 하나만 켠다
 static std::wstring g_osdText;
 static DWORD g_osdUntil = 0;
 static BYTE g_osdAlpha = 0;
@@ -335,6 +336,9 @@ static void playIndex(int idx) {
     // 영상에서 음악으로 넘어갈 때 이전 영상 프레임이 남지 않도록 음악 화면을 바로 그린다
     if (g_audioMode) repaintVideo();
 }
+static void openLaunchFiles(const std::vector<std::wstring>& files);
+static bool isSubtitleFile(const std::wstring& p);
+static bool loadDroppedSubtitle(const std::wstring& path);
 static void openFile(const std::wstring& file) {
     // 즉시 재생하고, 같은 폴더의 나머지 미디어는 백그라운드에서 목록으로 불러온다
     g_playlist.clear();
@@ -662,7 +666,7 @@ static void layoutChildren() {
                 SetWindowPos(g_title, HWND_TOP, tp.x, tp.y, W, TITLE_H, SWP_NOACTIVATE);
             }
             SetWindowPos(g_title, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        } else if ((g_barVisible || g_chromeAlpha > 0 || g_chromeTarget > 0) && !g_fullscreen) {
+        } else if ((g_barVisible || g_chromeAlpha > 0 || g_chromeTarget > 0)) {
             int cw = trafficClusterW();
             int ch = S(36);
             {
@@ -1071,8 +1075,8 @@ static BarLayout barLayout(int W) {
     L.play = circleRect(x + dp / 2, cy, dp); x += dp + S(8);
     L.next = circleRect(x + d / 2, cy, d);
     int rx = W - S(16);
-    L.full = circleRect(rx - d / 2, cy, d); rx -= d + S(8);
-    L.update = circleRect(rx - d / 2, cy, d); rx -= d + S(14);
+    L.full = {0, 0, 0, 0};
+    L.update = {0, 0, 0, 0};
     L.speed = L.adjust = L.corner = {0, 0, 0, 0};
     if (W >= S(720)) {
         L.vol = {rx - S(96), cy - S(9), rx, cy + S(9)}; rx -= S(96) + S(4);
@@ -1321,11 +1325,8 @@ static void paintBar(HWND hwnd) {
         drawSpeakerGlyph(g, L.volIcon, g_muted || g_volume <= 0, ink);
         if (L.vol.right > L.vol.left) drawSlider(dc, L.vol, g_muted ? 0 : g_volume / 130.0, glass ? RGB(235, 235, 240) : RGB(120, 120, 128));
 
-        circle(L.update, BH_UPDATE);
-        drawUpdateGlyph(g, L.update, ink);
-        if (g_updateAvailable) drawUpdateDot(g, L.update);
-        circle(L.full, BH_FULL);
-        drawFullGlyph(g, L.full, g_fullscreen, ink);
+        // 0.2.4: 조작 막대 오른쪽의 업데이트·전체화면 원형 버튼은 없앤다.
+        // 업데이트 확인은 시작 시 자동 확인과 오른쪽 클릭 메뉴에 남고, 전체화면은 Enter·더블클릭·F.
     }
     fixTextAlpha((BYTE*)bits, W, H);
     BYTE fade = g_chromeAlpha;
@@ -1353,8 +1354,7 @@ static int barHitTest(int x, int y, int W) {
     if (inCircle(L.prev, x, y)) return BH_PREV;
     if (inCircle(L.next, x, y)) return BH_NEXT;
     if (inCircle(L.volIcon, x, y)) return BH_VOLICON;
-    if (inCircle(L.full, x, y)) return BH_FULL;
-    if (inCircle(L.update, x, y)) return BH_UPDATE;
+    (void)L;
     return BH_NONE;
 }
 static void barSeekTo(int x, int W) {
@@ -1385,7 +1385,6 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else {
             int h = barHitTest(x, y, W);
             if (h != g_barHover) { g_barHover = h; InvalidateRect(hwnd, nullptr, FALSE); }
-            if (h == BH_UPDATE) { RECT rc; GetClientRect(hwnd, &rc); showUpdateTip(hwnd, barLayout(rc.right).update); }
             else hideUpdateTip();
         }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -1424,8 +1423,6 @@ static LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case BH_PREV: playNext(-1); break;
             case BH_NEXT: playNext(1); break;
             case BH_VOLICON: g_muted = !g_muted; mpvSetFlag("mute", g_muted ? 1 : 0); showOsd(g_muted ? L"음소거" : L"소리 켜짐"); break;
-            case BH_FULL: setFullscreen(!g_fullscreen); break;
-            case BH_UPDATE: startUpdateCheck(true); break;
             }
         }
         g_lastMouse = GetTickCount();
@@ -2014,15 +2011,44 @@ static void paintTitle(HWND hwnd) {
         } else {
             g.Clear(Gdiplus::Color(0, 0, 0, 0));
         }
-        COLORREF cols[3] = {RGB(255, 189, 46), RGB(40, 200, 64), RGB(255, 95, 87)};
-        COLORREF edges[3] = {RGB(222, 161, 35), RGB(26, 171, 41), RGB(224, 68, 62)};
-        BYTE ca = overlay ? 120 : 255;
+        COLORREF dimTop[3] = {RGB(176, 136, 58), RGB(46, 132, 62), RGB(176, 78, 72)};
+        COLORREF dimBot[3] = {RGB(112, 80, 24), RGB(16, 78, 30), RGB(112, 40, 38)};
+        COLORREF vividTop[3] = {RGB(255, 220, 120), RGB(110, 232, 126), RGB(255, 150, 142)};
+        COLORREF vividBot[3] = {RGB(254, 188, 46), RGB(40, 200, 64), RGB(255, 95, 87)};
+        COLORREF rimDim[3] = {RGB(96, 68, 18), RGB(12, 64, 24), RGB(96, 32, 30)};
+        COLORREF rimLit[3] = {RGB(196, 138, 20), RGB(22, 140, 42), RGB(196, 62, 56)};
         for (int i = 0; i < 3; i++) {
             RECT r = trafficRect(i);
-            COLORREF c = active ? cols[i] : RGB(214, 214, 218);
-            gpFillCircle(g, r, c, ca);
-            Gdiplus::Pen ep(gpColor(active ? edges[i] : RGB(196, 196, 200), overlay ? 160 : 255), 0.8f);
-            g.DrawEllipse(&ep, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top));
+            bool lit = (g_titleHotIndex == i + 1);
+            float x = (float)r.left, y = (float)r.top;
+            float d = (float)(r.right - r.left);
+            if (lit) {
+                Gdiplus::SolidBrush glow(Gdiplus::Color(78, GetRValue(vividBot[i]), GetGValue(vividBot[i]), GetBValue(vividBot[i])));
+                g.FillEllipse(&glow, x - (float)S(3), y - (float)S(3), d + (float)S(6), d + (float)S(6));
+            }
+            COLORREF top = lit ? vividTop[i] : (active ? dimTop[i] : RGB(188, 188, 194));
+            COLORREF bot = lit ? vividBot[i] : (active ? dimBot[i] : RGB(150, 150, 156));
+            BYTE ca = lit ? 255 : (overlay ? 190 : 255);
+            Gdiplus::LinearGradientBrush grad(
+                Gdiplus::PointF(x, y - 0.5f), Gdiplus::PointF(x, y + d + 0.5f),
+                Gdiplus::Color(ca, GetRValue(top), GetGValue(top), GetBValue(top)),
+                Gdiplus::Color(ca, GetRValue(bot), GetGValue(bot), GetBValue(bot)));
+            g.FillEllipse(&grad, x, y, d, d);
+            // 위쪽 가장자리의 부드러운 하이라이트
+            Gdiplus::GraphicsPath hp;
+            hp.AddEllipse(x + d * 0.16f, y + d * 0.08f, d * 0.68f, d * 0.46f);
+            Gdiplus::PathGradientBrush hb(&hp);
+            hb.SetCenterColor(Gdiplus::Color(lit ? 150 : 90, 255, 255, 255));
+            Gdiplus::Color edge(0, 255, 255, 255);
+            INT one = 1;
+            hb.SetSurroundColors(&edge, &one);
+            g.FillPath(&hb, &hp);
+            // 작은 반사광
+            Gdiplus::SolidBrush spec(Gdiplus::Color(lit ? 210 : 130, 255, 255, 255));
+            g.FillEllipse(&spec, x + d * 0.28f, y + d * 0.16f, d * 0.22f, d * 0.14f);
+            COLORREF rim = lit ? rimLit[i] : (active ? rimDim[i] : RGB(140, 140, 146));
+            Gdiplus::Pen ep(Gdiplus::Color(lit ? 230 : 200, GetRValue(rim), GetGValue(rim), GetBValue(rim)), std::max(1.0f, d * 0.08f));
+            g.DrawEllipse(&ep, x + 0.4f, y + 0.4f, d - 0.8f, d - 0.8f);
             if (g_titleHot && active) {
                 float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f;
                 float s2 = (r.right - r.left) * 0.24f;
@@ -2047,14 +2073,12 @@ static void paintTitle(HWND hwnd) {
                     }
                 }
             }
+
         }
         if (!overlay) {
             RECT tr = {S(90), 0, W - S(90), H};
             gpTextLayer(g, L"간단재생기", tr, g_fontBarSmall, active ? RGB(60, 60, 66) : RGB(150, 150, 156), 255, 1);
-            RECT ub = titleUpdateRect();
-            gpFillCircle(g, ub, g_titleUpdateHot ? RGB(226, 226, 232) : RGB(236, 236, 240));
-            drawUpdateGlyph(g, ub, RGB(60, 60, 66));
-            if (g_updateAvailable) drawUpdateDot(g, ub);
+            // 0.2.4: 파일 없는 화면의 업데이트 버튼도 없앤다.
         }
     }
     BYTE fade = (!g_loaded) ? 255 : g_chromeAlpha;
@@ -2079,8 +2103,14 @@ static LRESULT CALLBACK TitleProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: paintTitle(hwnd); return 0;
     case WM_MOUSEMOVE: {
         if (cursorMoved()) showBar();
-        bool hot = true;
-        if (hot != g_titleHot) { g_titleHot = hot; InvalidateRect(hwnd, nullptr, FALSE); }
+        int xh = GET_X_LPARAM(lp), yh = GET_Y_LPARAM(lp);
+        int idx = trafficHit(xh, yh);
+        bool hot = idx != 0 || !playbackChrome();
+        if (hot != g_titleHot || idx != g_titleHotIndex) {
+            g_titleHot = hot;
+            g_titleHotIndex = idx;
+            presentLayered(hwnd);
+        }
         {
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             bool uh = !playbackChrome() && inRect(titleUpdateRect(), x, y);
@@ -2093,17 +2123,21 @@ static LRESULT CALLBACK TitleProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
         g_titleHot = false;
+        g_titleHotIndex = 0;
         g_titleUpdateHot = false;
         hideUpdateTip();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        presentLayered(hwnd);
         if (g_loaded && !shouldKeepBar() && !cursorInsidePlayer()) showBar(false);
         return 0;
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        if (!playbackChrome() && inRect(titleUpdateRect(), x, y)) { startUpdateCheck(true); return 0; }
         int hit = trafficHit(x, y);
         if (hit == 1) { ShowWindow(g_main, SW_MINIMIZE); return 0; }
-        if (hit == 2) { ShowWindow(g_main, IsZoomed(g_main) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+        if (hit == 2) {
+            if (g_fullscreen) setFullscreen(false);
+            else ShowWindow(g_main, IsZoomed(g_main) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
         if (hit == 3) { PostMessageW(g_main, WM_CLOSE, 0, 0); return 0; }
         // 위쪽 가장자리: 크기 조절
         if (y < S(5) && !IsZoomed(g_main)) {
@@ -2731,7 +2765,7 @@ static void showContextMenu(HWND hwnd) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_CTX_GUIDE, L"기능 안내");
     AppendMenuW(m, MF_STRING, IDM_CTX_UPDATE, g_updateAvailable ? L"업데이트 확인  ● 새 버전 있음" : L"업데이트 확인");
-    AppendMenuW(m, MF_STRING, IDM_CTX_VERSION, L"버전 정보 (v0.2.3)");
+    AppendMenuW(m, MF_STRING, IDM_CTX_VERSION, L"버전 정보 (v0.2.4)");
     POINT pt; GetCursorPos(&pt);
     g_menuOpen = true;
     showBar();
@@ -2744,7 +2778,7 @@ static void showContextMenu(HWND hwnd) {
     else if (cmd == (int)IDM_CTX_GUIDE) openFeatureGuide();
     else if (cmd == (int)IDM_CTX_UPDATE) startUpdateCheck(true);
     else if (cmd == (int)IDM_CTX_VERSION) {
-        MessageBoxW(g_main, L"간단재생기 v0.2.3\n상명고 장인균 제작", L"버전 정보", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_main, L"간단재생기 v0.2.4\n상명고 장인균 제작", L"버전 정보", MB_OK | MB_ICONINFORMATION);
     }
     else if (cmd == (int)IDM_CTX_ADJUST) togglePanel();
     else if (cmd == (int)IDM_CTX_SUB_TOGGLE) toggleSubtitles();
@@ -2755,6 +2789,117 @@ static void showContextMenu(HWND hwnd) {
     }
     else if (cmd >= (int)IDM_CTX_SUB_BASE && cmd < (int)IDM_CTX_SUB_BASE + (int)tracks.size()) selectSubtitle(tracks[cmd - IDM_CTX_SUB_BASE].id);
     SetFocus(g_main);
+}
+
+static HANDLE g_instanceMutex = nullptr;
+static const ULONG_PTR kCopyFiles = 0x56303234;
+
+static void openLaunchFiles(const std::vector<std::wstring>& files) {
+    std::wstring media;
+    std::vector<std::wstring> subs;
+    for (auto& f : files) {
+        if (f.empty()) continue;
+        if (isSubtitleFile(f)) subs.push_back(f);
+        else if (media.empty()) media = f;
+    }
+    if (!media.empty()) openFile(media);
+    for (auto& sub : subs) loadDroppedSubtitle(sub);
+}
+
+static void focusExistingPlayer(HWND hwnd) {
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    AllowSetForegroundWindow(pid);
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+}
+
+static BOOL CALLBACK findPlayerProc(HWND hwnd, LPARAM lp) {
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    wchar_t dbg[300];
+    wsprintfW(dbg, L"enum hwnd=%p cls=%s\r\n", hwnd, cls);
+    HANDLE hf = CreateFileW(L"C:\\qa\\si.log", FILE_APPEND_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) { DWORD wr=0; WriteFile(hf, dbg, lstrlenW(dbg)*2, &wr, nullptr); CloseHandle(hf); }
+    if (wcscmp(cls, L"VideoPlayerMain") == 0) {
+        *(HWND*)lp = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+static HWND findExistingPlayer() {
+    HWND found = FindWindowW(L"VideoPlayerMain", nullptr);
+    if (!found) EnumWindows(findPlayerProc, (LPARAM)&found);
+    return found;
+}
+
+
+static std::wstring handoffPath() {
+    wchar_t dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, dir);
+    return std::wstring(dir) + L"VideoPlayerHandoff.txt";
+}
+static bool writeHandoffFile(const std::vector<std::wstring>& files) {
+    std::wstring payload;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (i) payload.push_back(L'\n');
+        payload += files[i];
+    }
+    HANDLE hf = CreateFileW(handoffPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    if (!payload.empty()) WriteFile(hf, payload.data(), (DWORD)(payload.size() * sizeof(wchar_t)), &wr, nullptr);
+    CloseHandle(hf);
+    return true;
+}
+static void pollHandoffFile(HWND hwnd) {
+    std::wstring path = handoffPath();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD size = GetFileSize(hf, nullptr);
+    std::wstring payload;
+    if (size && size != INVALID_FILE_SIZE) {
+        payload.resize(size / sizeof(wchar_t));
+        DWORD rd = 0;
+        ReadFile(hf, payload.data(), size, &rd, nullptr);
+    }
+    CloseHandle(hf);
+    DeleteFileW(path.c_str());
+    std::vector<std::wstring> files;
+    std::wstring cur;
+    for (wchar_t ch : payload) {
+        if (ch == L'\n') { if (!cur.empty()) files.push_back(cur); cur.clear(); }
+        else if (ch != L'\0' && ch != L'\r') cur.push_back(ch);
+    }
+    if (!cur.empty()) files.push_back(cur);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    if (!files.empty()) openLaunchFiles(files);
+    focusExistingPlayer(hwnd);
+    SetFocus(hwnd);
+}
+
+static bool handOffToExisting(const std::vector<std::wstring>& files) {
+    HWND existing = nullptr;
+    for (int i = 0; i < 40 && !existing; i++) {
+        existing = FindWindowW(L"VideoPlayerMain", nullptr);
+        if (!existing) Sleep(50);
+    }
+    if (!existing) return false;
+    std::wstring payload;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (i) payload.push_back(L'\n');
+        payload += files[i];
+    }
+    COPYDATASTRUCT cds = {};
+    cds.dwData = kCopyFiles;
+    cds.cbData = (DWORD)((payload.size() + 1) * sizeof(wchar_t));
+    cds.lpData = (void*)payload.c_str();
+    DWORD_PTR result = 0;
+    SendMessageTimeoutW(existing, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 4000, &result);
+    focusExistingPlayer(existing);
+    return true;
 }
 
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2908,6 +3053,27 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else setVolume(g_volume + (delta > 0 ? 5 : -5));
         return 0;
     }
+    case WM_COPYDATA: {
+        COPYDATASTRUCT* cds = (COPYDATASTRUCT*)lp;
+        if (!cds || cds->dwData != kCopyFiles) break;
+        std::wstring payload;
+        if (cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+            payload.assign((const wchar_t*)cds->lpData, cds->cbData / sizeof(wchar_t));
+            if (!payload.empty() && payload.back() == L'\0') payload.pop_back();
+        }
+        std::vector<std::wstring> files;
+        std::wstring cur;
+        for (wchar_t ch : payload) {
+            if (ch == L'\n') { if (!cur.empty()) files.push_back(cur); cur.clear(); }
+            else cur.push_back(ch);
+        }
+        if (!cur.empty()) files.push_back(cur);
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        openLaunchFiles(files);
+        focusExistingPlayer(hwnd);
+        SetFocus(hwnd);
+        return TRUE;
+    }
     case WM_DROPFILES: {
         HDROP drop = (HDROP)wp;
         UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
@@ -2926,6 +3092,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         if (wp == 1) {
+            pollHandoffFile(hwnd);
             pollMpv();
             noteCursorActivity();
             tickOsd();
@@ -3056,6 +3223,24 @@ static void recreateFonts() {
     TITLE_H = S(40);
 }
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
+    g_instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\VideoPlayerSingleInstance");
+    DWORD mutexErr = GetLastError();
+    bool already = (g_instanceMutex && mutexErr == ERROR_ALREADY_EXISTS);
+
+    if (already) {
+        int argc0 = 0;
+        LPWSTR* argv0 = CommandLineToArgvW(GetCommandLineW(), &argc0);
+        std::vector<std::wstring> files;
+        if (argv0) {
+            for (int i = 1; i < argc0; i++) if (argv0[i][0]) files.push_back(argv0[i]);
+            LocalFree(argv0);
+        }
+        if (handOffToExisting(files) || writeHandoffFile(files)) {
+            CloseHandle(g_instanceMutex);
+            return 0;
+        }
+        // 기존 창이 아직 없으면 잠시 기다린 뒤에도 없으면 직접 연다.
+    }
     {
         typedef BOOL (WINAPI *SetCtxFn)(DPI_AWARENESS_CONTEXT);
         auto setCtx = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
@@ -3125,13 +3310,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
 
     // 레이어드 자식 창은 실제 Windows의 OpenGL/DWM 조합에서 그려지지 않을 수 있다.
     // 둥근 모서리는 SetWindowRgn으로 처리하므로 일반 자식 창으로 만든다.
-    g_bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"VideoPlayerBar", L"", WS_POPUP | WS_VISIBLE,
+    g_bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"VideoPlayerBar", L"", WS_POPUP,
         0, 0, 960, BAR_H, g_main, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(0, L"VideoPlayerPanel", L"", WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, PANEL_W, PANEL_H, g_main, nullptr, inst, nullptr);
     g_list = CreateWindowExW(0, L"VideoPlayerList", L"", WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, 340, 400, g_main, nullptr, inst, nullptr);
-    g_title = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"VideoPlayerTitle", L"", WS_POPUP | WS_VISIBLE,
+    g_title = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"VideoPlayerTitle", L"", WS_POPUP,
         0, 0, 960, TITLE_H, g_main, nullptr, inst, nullptr);
     g_osd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, L"VideoPlayerOsd", L"", WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, 200, 52, g_main, nullptr, inst, nullptr);
@@ -3200,19 +3385,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     p_mpv_render_context_set_update_callback(g_render, onMpvUpdate, nullptr);
 
     layoutChildren();
+    // 파일을 넘겨 실행하면 창을 보이기 전에 연다. 그래야 첫 화면부터 반투명 조작 막대가 나온다.
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::wstring> launchFiles;
+    if (argv) {
+        for (int i = 1; i < argc; i++) if (argv[i][0]) launchFiles.push_back(argv[i]);
+        LocalFree(argv);
+    }
+    openLaunchFiles(launchFiles);
+    layoutChildren();
+    presentLayered(g_bar);
+    presentLayered(g_title);
     ShowWindow(g_main, showCmd);
     UpdateWindow(g_main);
+    layoutChildren();
+    presentLayered(g_bar);
+    presentLayered(g_title);
     SetFocus(g_main);
     SetTimer(g_main, 1, 200, nullptr);
     SetTimer(g_main, 2, 2500, nullptr);
     installUpdateMenu();
     g_lastMouse = GetTickCount();
-
-    // 명령행 인자로 파일 열기
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc > 1 && argv[1][0]) openFile(argv[1]);
-    if (argv) LocalFree(argv);
     (void)cmdLine;
 
     MSG msg;

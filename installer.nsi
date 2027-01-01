@@ -1,12 +1,12 @@
 Unicode True
 !include "MUI2.nsh"
 
-Name "간단재생기 0.2.3"
+Name "간단재생기 0.2.4"
 OutFile "dist\VideoPlayer-Setup.exe"
 InstallDir "$PROGRAMFILES64\VideoPlayer"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-BrandingText "간단재생기 v0.2.3 · 상명고 장인균 제작"
+BrandingText "간단재생기 v0.2.4 · 상명고 장인균 제작"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "assets\icon.ico"
@@ -38,7 +38,7 @@ Section "Video Player" SecMain
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayName" "간단재생기"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.2.3"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayVersion" "0.2.4"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "Publisher" "ice2322KR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoPlayer" "DisplayIcon" "$INSTDIR\VideoPlayer.exe"
   ; 연결 프로그램 등록 (열기 메뉴에 표시)
