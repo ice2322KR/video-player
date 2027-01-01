@@ -55,7 +55,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
           python tools\check_nsis_crc.py dist\VideoPlayer-Setup.exe
           if ($LASTEXITCODE -ne 0) { throw "NSIS integrity CRC check failed" }
-          Copy-Item "docs\기능안내.png" dist\기능안내.png -Force
+          Copy-Item "docseature-guide.png" dist\기능안내.png -Force
           Compress-Archive -Path dist\VideoPlayer.exe, dist\libmpv-2.dll, dist\기능안내.png -DestinationPath dist\VideoPlayer-portable.zip -Force
           Get-ChildItem dist | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
