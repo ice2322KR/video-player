@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<style>
+@font-face { font-family: G; src: local("Gothic A1"); }
+body { margin:0; background:#f4f7fb; font-family:"Gothic A1","Noto Sans CJK KR",sans-serif; color:#1c2430; }
+.wrap { width:1600px; padding:56px 64px 48px; box-sizing:border-box; }
+h1 { font-size:52px; margin:0 0 8px; letter-spacing:-1px; }
+.sub { color:#5b6b7c; font-size:22px; margin-bottom:36px; }
+.grid { display:grid; grid-template-columns: 1.15fr 0.85fr; gap:28px; }
+.card { background:#fff; border-radius:28px; padding:28px 32px; box-shadow:0 10px 30px rgba(40,80,120,.08); }
+h2 { font-size:26px; margin:0 0 18px; }
+.row { display:flex; align-items:center; gap:16px; padding:9px 0; border-bottom:1px solid #eef2f6; font-size:20px; }
+.row:last-child { border-bottom:0; }
+kbd { display:inline-flex; min-width:118px; justify-content:center; background:#eef4fa; color:#1d4f78; border-radius:12px; padding:6px 12px; font-weight:700; font-size:18px; }
+.feat { font-size:20px; line-height:1.55; margin:0 0 12px; }
+.quad { display:grid; grid-template-columns:1fr 1fr; gap:10px; width:280px; margin-top:8px; }
+.q { height:78px; border-radius:16px; background:#e7f3fb; display:flex; align-items:center; justify-content:center; font-weight:700; color:#2b6f9c; font-size:22px; }
+.foot { margin-top:28px; color:#6b7c8d; font-size:18px; }
+</style></head>
+<body><div class="wrap">
+<h1>간단재생기 기능 안내</h1>
+<div class="sub">v0.2.2 · 영상과 음악을 가볍게 재생합니다 · 상명고 장인균 제작</div>
+<div class="grid">
+<div class="card">
+<h2>키보드</h2>
+<div class="row"><kbd>Space</kbd><span>재생 / 일시정지</span></div>
+<div class="row"><kbd>← / →</kbd><span>5초 뒤로 / 앞으로 · 화면에 “+5초 · 현재 / 전체” 표시</span></div>
+<div class="row"><kbd>Ctrl+← / →</kbd><span>30초 뒤로 / 앞으로</span></div>
+<div class="row"><kbd>↑ / ↓</kbd><span>볼륨 올리기 / 내리기</span></div>
+<div class="row"><kbd>PgUp / PgDn</kbd><span>이전 / 다음 파일</span></div>
+<div class="row"><kbd>1 / 2 / 3 / 4</kbd><span>화면을 4등분해 해당 위치로 이동·크기 조절 (숫자패드 포함)</span></div>
+<div class="row"><kbd>Enter</kbd><span>전체화면 전환 · 다시 누르면 이전 위치·크기·분할 상태로 복귀</span></div>
+<div class="row"><kbd>Esc</kbd><span>바로 바탕화면 보기 (전체화면이어도 최소화)</span></div>
+<div class="row"><kbd>C / X / Z</kbd><span>속도 빠르게 / 느리게 / 1배속</span></div>
+<div class="row"><kbd>[ / ]</kbd><span>속도 느리게 / 빠르게</span></div>
+<div class="row"><kbd>P</kbd><span>순수 화면 캡처 · 사진\간단재생기 캡처 폴더에 저장</span></div>
+<div class="row"><kbd>M</kbd><span>음소거</span></div>
+<div class="row"><kbd>F</kbd><span>전체화면</span></div>
+<div class="row"><kbd>L</kbd><span>파일 목록 열기 / 닫기</span></div>
+<div class="row"><kbd>Ctrl+O</kbd><span>파일 열기</span></div>
+</div>
+<div>
+<div class="card" style="margin-bottom:28px">
+<h2>1 · 2 · 3 · 4 화면 분할</h2>
+<div class="quad"><div class="q">1<br>왼쪽 위</div><div class="q">3<br>오른쪽 위</div><div class="q">2<br>왼쪽 아래</div><div class="q">4<br>오른쪽 아래</div></div>
+<p class="feat" style="margin-top:16px">현재 모니터 작업 영역의 정확히 1/4 크기로 맞춥니다. 전체화면이면 먼저 해제합니다. “귀퉁이” 버튼도 같은 네 위치를 순서대로 돕니다.</p>
+</div>
+<div class="card">
+<h2>마우스와 화면</h2>
+<p class="feat">재생 중에는 제목 표시줄이 없습니다. 마우스를 움직이면 오른쪽 위 원형 버튼(최소화 · 최대화 · 닫기)과 아래 조작 막대가 나타납니다.</p>
+<p class="feat">1.5초 동안 움직임이 없으면 버튼과 조작 막대가 사라지고 영상만 남습니다. 일시정지 중에는 막대가 유지됩니다.</p>
+<p class="feat">조작 막대에는 현재 시간 / 전체 시간과 재생 위치가 표시됩니다.</p>
+<p class="feat">영상 영역을 드래그하면 창이 이동합니다. 더블클릭은 전체화면입니다.</p>
+<p class="feat">오른쪽 클릭: 파일 목록, 기능 안내, 업데이트 확인, 버전 정보.</p>
+<p class="feat">파일을 열면 같은 폴더의 재생 가능한 파일을 목록에 자동으로 넣습니다. MP3 등 음악도 재생합니다.</p>
+<p class="feat">시작할 때 새 버전을 확인하고, 새 버전이 있으면 조작 막대에 작은 표시가 생깁니다.</p>
+<p class="feat">파일이 없을 때는 밝은 제목 표시줄이 보이고, 원형 버튼은 오른쪽 위에 있습니다.</p>
+</div>
+</div>
+</div>
+<div class="foot">휠: 볼륨 · Ctrl+휠: 속도 · 파일을 창에 끌어다 놓아 열기 · Backspace: 목록에서 상위 폴더</div>
+</div></body></html>

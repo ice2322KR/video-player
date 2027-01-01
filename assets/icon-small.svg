@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#A9DCF3"/>
+      <stop offset="1" stop-color="#6BB2DA"/>
+    </linearGradient>
+    <linearGradient id="cream" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF8EC"/>
+      <stop offset="1" stop-color="#EBD6B6"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="url(#tile)"/>
+  <rect x="5" y="5" width="22" height="22" rx="4" fill="url(#cream)"/>
+  <rect x="7.2" y="10" width="17.6" height="12" rx="1.6" fill="#6AADD4"/>
+  <g fill="#79B4D4">
+    <rect x="8" y="6.4" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="12.2" y="6.4" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="16.4" y="6.4" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="20.6" y="6.4" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="8" y="23.2" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="12.2" y="23.2" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="16.4" y="23.2" width="2.4" height="2.4" rx="0.6"/>
+    <rect x="20.6" y="23.2" width="2.4" height="2.4" rx="0.6"/>
+  </g>
+  <circle cx="16" cy="16" r="5.2" fill="url(#cream)"/>
+  <path d="M14.6 13.3c0-.6.7-1 1.2-.7l4.4 2.8c.5.3.5 1 0 1.3l-4.4 2.8c-.5.3-1.2-.1-1.2-.7z" fill="#FFFDF8"/>
+</svg>

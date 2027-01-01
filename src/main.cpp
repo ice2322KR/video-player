@@ -106,7 +106,8 @@ static std::wstring lowerExt(const std::wstring& p) {
 }
 static bool isVideoFile(const std::wstring& p) {
     static const wchar_t* exts[] = {L"mp4",L"mkv",L"avi",L"mov",L"webm",L"wmv",L"flv",L"m4v",
-        L"mpg",L"mpeg",L"ts",L"m2ts",L"mts",L"3gp",L"ogv",L"vob",L"rmvb",L"asf",L"divx",L"f4v",L"m3u8"};
+        L"mpg",L"mpeg",L"mpe",L"m1v",L"m2v",L"ts",L"tsv",L"tsa",L"m2ts",L"mts",L"m2t",L"tp",L"trp",
+        L"3gp",L"3g2",L"ogv",L"vob",L"evo",L"rmvb",L"rm",L"asf",L"divx",L"f4v",L"m3u8",L"mxf",L"dav",L"264",L"265",L"hevc",L"h264"};
     std::wstring e = lowerExt(p);
     for (auto x : exts) if (e == x) return true;
     return false;
@@ -173,6 +174,12 @@ static int g_listScroll = 0, g_listHover = -1;
 static RECT g_savedRect = {};
 static RECT g_normalRect = {};
 static bool g_cornerMode = false;
+static bool g_savedZoomed = false;
+static bool g_savedCornerMode = false;
+static int g_savedCorner = -1;
+static RECT g_chromeRect = {};
+static bool g_aspectFitted = false;
+static bool g_updateAvailable = false;
 static DWORD g_lastEsc = 0;
 static int g_lastShownSecond = -1;
 static bool g_lastShownPaused = true;
@@ -220,11 +227,18 @@ static int mpvGetFlag(const char* name, int def = 0) {
     if (g_mpv && p_mpv_get_property(g_mpv, name, MPV_FORMAT_FLAG, &v) < 0) return def;
     return v;
 }
+static long long mpvGetInt64(const char* name, long long def = 0) {
+    int64_t v = def;
+    if (g_mpv && p_mpv_get_property(g_mpv, name, MPV_FORMAT_INT64, &v) < 0) return def;
+    return (long long)v;
+}
 static void showBar(bool show = true);
 static void toggleList(bool forceShow = false);
 static void refreshBar();
 static void closeList();
 static void layoutChildren();
+static int trafficClusterW();
+static RECT trafficRect(int i);
 static void updateTitle();
 static void showOsd(const std::wstring& text, const std::wstring& action = L"", const std::wstring& folder = L"");
 static void stepSpeed(int dir);
@@ -232,6 +246,7 @@ static void layoutOsd();
 static void captureFrame();
 static std::wstring speedText(double v);
 static bool cursorMoved();
+static bool cursorOverWindow(HWND h);
 static void recreateFonts();
 
 // ---------- 재생 목록 ----------
@@ -298,6 +313,7 @@ static void playIndex(int idx) {
     g_timePos = 0;
     updateTitle();
     showBar(); refreshBar();
+    layoutChildren();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static void openFile(const std::wstring& file) {
@@ -326,8 +342,11 @@ static void seekBy(double sec) {
     if (!g_loaded) return;
     std::string s = std::to_string(sec);
     mpvCmd({"seek", s.c_str(), "relative"});
-    wchar_t b[32];
-    swprintf(b, 32, L"%+d초", (int)sec);
+    double pos = mpvGetDouble("time-pos", g_timePos) + sec;
+    if (g_duration > 0) pos = clampd(pos, 0, g_duration);
+    else if (pos < 0) pos = 0;
+    wchar_t b[80];
+    swprintf(b, 80, L"%+d초 · %s / %s", (int)sec, fmtTime(pos).c_str(), fmtTime(g_duration).c_str());
     showOsd(b);
     showBar();
 }
@@ -359,10 +378,19 @@ static void updateTitle() {
 // ---------- 창 배치: 전체화면 / 귀퉁이 ----------
 static void setFullscreen(bool fs) {
     if (fs == g_fullscreen) return;
-    g_fullscreen = fs;
     if (fs) {
-        GetWindowRect(g_main, &g_savedRect);
+        if (g_aspectFitted) {
+            g_savedRect = g_chromeRect;
+            g_aspectFitted = false;
+        } else {
+            GetWindowRect(g_main, &g_savedRect);
+        }
         g_savedStyle = GetWindowLongW(g_main, GWL_STYLE);
+        g_savedZoomed = IsZoomed(g_main) != 0;
+        g_savedCornerMode = g_cornerMode;
+        g_savedCorner = g_corner;
+        g_fullscreen = true;
+        if (g_savedZoomed) ShowWindow(g_main, SW_RESTORE);
         HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = {sizeof(mi)};
         GetMonitorInfoW(mon, &mi);
@@ -371,35 +399,60 @@ static void setFullscreen(bool fs) {
                      mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-        SetWindowLongW(g_main, GWL_STYLE, g_savedStyle);
+        g_fullscreen = false;
+        SetWindowLongW(g_main, GWL_STYLE, g_savedStyle ? g_savedStyle : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN));
         SetWindowPos(g_main, nullptr, g_savedRect.left, g_savedRect.top,
                      g_savedRect.right - g_savedRect.left,
                      g_savedRect.bottom - g_savedRect.top, SWP_FRAMECHANGED | SWP_NOZORDER);
+        if (g_savedZoomed) ShowWindow(g_main, SW_MAXIMIZE);
+        g_cornerMode = g_savedCornerMode;
+        g_corner = g_savedCorner;
     }
     layoutChildren();
     showBar();
 }
-static void moveToCorner() {
+// 0 좌상, 1 좌하, 2 우상, 3 우하  (숫자키 1, 2, 3, 4)
+static void placeInQuadrant(int q) {
+    if (q < 0 || q > 3) return;
     if (g_fullscreen) setFullscreen(false);
+    if (g_aspectFitted) {
+        SetWindowPos(g_main, nullptr, g_chromeRect.left, g_chromeRect.top,
+                     g_chromeRect.right - g_chromeRect.left, g_chromeRect.bottom - g_chromeRect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        g_aspectFitted = false;
+    }
+    if (IsZoomed(g_main)) ShowWindow(g_main, SW_RESTORE);
     if (!g_cornerMode) { GetWindowRect(g_main, &g_normalRect); g_cornerMode = true; }
-    g_corner = (g_corner + 1) % 4;
+    g_corner = q;
     HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     RECT wa = mi.rcWork;
-    int w = (wa.right - wa.left) / 2;
-    int h = (wa.bottom - wa.top) / 2;
-    int x = (g_corner == 1 || g_corner == 2) ? wa.right - w : wa.left;
-    int y = (g_corner >= 2) ? wa.bottom - h : wa.top;
+    int midX = wa.left + (wa.right - wa.left) / 2;
+    int midY = wa.top + (wa.bottom - wa.top) / 2;
+    int x = (q == 2 || q == 3) ? midX : wa.left;
+    int y = (q == 1 || q == 3) ? midY : wa.top;
+    int r = (q == 2 || q == 3) ? wa.right : midX;
+    int b = (q == 1 || q == 3) ? wa.bottom : midY;
     ShowWindow(g_main, SW_RESTORE);
-    SetWindowPos(g_main, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-    // 잠시 최상위 유지 후 해제 (다른 창 작업을 방해하지 않도록)
+    SetWindowPos(g_main, HWND_TOPMOST, x, y, r - x, b - y, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
     SetTimer(g_main, 99, 300, nullptr);
     layoutChildren();
     showBar();
 }
+static void moveToCorner() {
+    // 귀퉁이 버튼: 1 좌상 -> 2 좌하 -> 3 우상 -> 4 우하 순서로 순환
+    int next = g_cornerMode ? (g_corner + 1) % 4 : 0;
+    placeInQuadrant(next);
+}
 static void restoreNormalSize() {
     if (g_fullscreen) { setFullscreen(false); return; }
+    if (g_aspectFitted) {
+        SetWindowPos(g_main, nullptr, g_chromeRect.left, g_chromeRect.top,
+                     g_chromeRect.right - g_chromeRect.left, g_chromeRect.bottom - g_chromeRect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        g_aspectFitted = false;
+    }
     if (g_cornerMode) {
         g_cornerMode = false;
         g_corner = -1;
@@ -428,9 +481,31 @@ static void layoutChildren() {
     int W = rc.right, H = rc.bottom;
     int top = 0;
     if (g_title) {
-        if (g_fullscreen) ShowWindow(g_title, SW_HIDE);
-        else { ShowWindow(g_title, SW_SHOWNA); MoveWindow(g_title, 0, 0, W, TITLE_H, TRUE); top = TITLE_H; }
+        if (!g_loaded) {
+            SetWindowRgn(g_title, nullptr, TRUE);
+            ShowWindow(g_title, SW_SHOWNA);
+            MoveWindow(g_title, 0, 0, W, TITLE_H, TRUE);
+            SetWindowPos(g_title, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if (g_barVisible && !g_fullscreen) {
+            int cw = trafficClusterW();
+            int ch = S(36);
+            MoveWindow(g_title, W - cw - S(8), S(8), cw, ch, TRUE);
+            HRGN rgn = CreateRectRgn(0, 0, 0, 0);
+            for (int i = 0; i < 3; i++) {
+                RECT r = trafficRect(i);
+                HRGN c = CreateEllipticRgn(r.left, r.top, r.right + 1, r.bottom + 1);
+                CombineRgn(rgn, rgn, c, RGN_OR);
+                DeleteObject(c);
+            }
+            SetWindowRgn(g_title, rgn, TRUE);
+            ShowWindow(g_title, SW_SHOWNA);
+            SetWindowPos(g_title, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            InvalidateRect(g_title, nullptr, FALSE);
+        } else {
+            ShowWindow(g_title, SW_HIDE);
+        }
     }
+    (void)top;
     if (g_bar) {
         int m = S(BAR_MARGIN);
         int bw = std::max(S(200), W - 2 * m);
@@ -451,16 +526,65 @@ static void drawRoundRect(HDC dc, RECT r, COLORREF fill);
 static void drawTextC(HDC dc, const std::wstring& t, RECT r, COLORREF color, HFONT font);
 static void drawSlider(HDC dc, RECT r, double frac, COLORREF accent);
 // ---------- 상태/컨트롤 바 표시 ----------
+static bool videoDisplaySize(int& vw, int& vh) {
+    long long dw = mpvGetInt64("video-params/dw", 0);
+    long long dh = mpvGetInt64("video-params/dh", 0);
+    if (dw <= 0 || dh <= 0) {
+        dw = mpvGetInt64("width", 0);
+        dh = mpvGetInt64("height", 0);
+    }
+    if (dw <= 0 || dh <= 0) return false;
+    vw = (int)dw; vh = (int)dh;
+    return true;
+}
+static void fitWindowToVideo() {
+    if (!g_main || g_fullscreen || g_audioMode || !g_loaded) return;
+    if (g_aspectFitted) return;
+    int vw = 0, vh = 0;
+    if (!videoDisplaySize(vw, vh)) return;
+    RECT wr; GetWindowRect(g_main, &wr);
+    RECT cr; GetClientRect(g_main, &cr);
+    int frameW = (wr.right - wr.left) - cr.right;
+    int frameH = (wr.bottom - wr.top) - cr.bottom;
+    int cw = cr.right, ch = cr.bottom;
+    if (cw < 2 || ch < 2) return;
+    double want = (double)vw / (double)vh;
+    double have = (double)cw / (double)ch;
+    if (std::fabs(want - have) < 0.01) return;
+    int nw = cw, nh = ch;
+    if (have > want) nw = std::max(2, (int)std::lround(ch * want));
+    else nh = std::max(2, (int)std::lround(cw / want));
+    g_chromeRect = wr;
+    g_aspectFitted = true;
+    int newW = nw + frameW, newH = nh + frameH;
+    int x = wr.left, y = wr.top;
+    if (g_cornerMode && (g_corner == 2 || g_corner == 3)) x = wr.right - newW;
+    if (g_cornerMode && (g_corner == 1 || g_corner == 3)) y = wr.bottom - newH;
+    if (IsZoomed(g_main)) ShowWindow(g_main, SW_RESTORE);
+    SetWindowPos(g_main, nullptr, x, y, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void restoreChromeRect() {
+    if (!g_aspectFitted || !g_main) return;
+    g_aspectFitted = false;
+    SetWindowPos(g_main, nullptr, g_chromeRect.left, g_chromeRect.top,
+                 g_chromeRect.right - g_chromeRect.left, g_chromeRect.bottom - g_chromeRect.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
 static void showBar(bool show) {
     if (show) {
         g_lastMouse = GetTickCount();
+        if (g_aspectFitted) restoreChromeRect();
         if (!g_barVisible) {
             g_barVisible = true;
             ShowWindow(g_bar, SW_SHOWNA);
+            SetWindowPos(g_bar, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             g_ignoreMouseUntil = GetTickCount() + 150;
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             InvalidateRect(g_bar, nullptr, FALSE);
             if (g_audioMode) InvalidateRect(g_main, nullptr, FALSE);
+            layoutChildren();
+        } else if (g_bar && !IsWindowVisible(g_bar)) {
+            ShowWindow(g_bar, SW_SHOWNA);
         }
     } else if (g_barVisible) {
         g_barVisible = false;
@@ -470,18 +594,25 @@ static void showBar(bool show) {
         g_barHover = 0;
         SetCursor(nullptr);
         if (g_audioMode) InvalidateRect(g_main, nullptr, FALSE);
+        fitWindowToVideo();
+        layoutChildren();
     }
 }
-// 커서가 실제로 움직였을 때만 true. 창 표시/숨김, 커서 숨김/표시, 다시 그리기로 생기는
-// 가짜 WM_MOUSEMOVE(같은 좌표)와 표시 전환 직후의 흔들림은 활동으로 보지 않는다.
 static bool cursorMoved() {
     POINT pt; GetCursorPos(&pt);
     if (g_lastCursorPos.x == -1 && g_lastCursorPos.y == -1) { g_lastCursorPos = pt; return false; }
     int dx = std::abs(pt.x - g_lastCursorPos.x), dy = std::abs(pt.y - g_lastCursorPos.y);
     if (dx == 0 && dy == 0) return false;
     g_lastCursorPos = pt;
-    if (GetTickCount() < g_ignoreMouseUntil && dx + dy < 4) return false;
+    // 표시/숨김 직후 1px 흔들림만 무시. 실제 이동은 항상 활동으로 본다.
+    if (GetTickCount() < g_ignoreMouseUntil && dx + dy < 2) return false;
     return true;
+}
+static void noteCursorActivity() {
+    if (!cursorMoved()) return;
+    POINT pt; GetCursorPos(&pt);
+    RECT wr; GetWindowRect(g_main, &wr);
+    if (PtInRect(&wr, pt) || (g_bar && cursorOverWindow(g_bar))) showBar();
 }
 static bool cursorOverWindow(HWND h) {
     if (!h || !IsWindowVisible(h)) return false;
@@ -728,18 +859,18 @@ static LRESULT CALLBACK ListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------- 컨트롤 바 (macOS / Safari 스타일) ----------
-enum { BH_NONE = 0, BH_PREV, BH_PLAY, BH_NEXT, BH_VOLICON, BH_SPEED, BH_ADJUST, BH_CORNER, BH_FULL, BH_SEEK, BH_VOL };
+enum { BH_NONE = 0, BH_PREV, BH_PLAY, BH_NEXT, BH_VOLICON, BH_SPEED, BH_ADJUST, BH_CORNER, BH_FULL, BH_SEEK, BH_VOL, BH_CLOSE, BH_MIN };
 struct BarLayout {
-    RECT seek, prev, play, next, time, volIcon, vol, speed, adjust, corner, full;
+    RECT seek, prev, play, next, time, volIcon, vol, speed, adjust, corner, full, closeBtn, minBtn;
 };
 static RECT circleRect(int cx, int cy, int d) { return {cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d}; }
 static BarLayout barLayout(int W) {
     BarLayout L;
     int H = BAR_H;
     int seekY = S(19);
-    int timeW = S(58);
+    int timeW = S(118);
     L.time = {S(14), seekY - S(10), S(14) + timeW, seekY + S(10)};
-    L.seek = {S(14) + timeW + S(50), seekY - S(9), W - S(14) - timeW, seekY + S(9)};
+    L.seek = {S(14) + timeW + S(10), seekY - S(9), W - S(150), seekY + S(9)};
     int cy = S(60);
     int d = S(34), dp = S(44);
     int x = S(16);
@@ -759,6 +890,8 @@ static BarLayout barLayout(int W) {
         L.vol = {0, 0, 0, 0};
         L.volIcon = circleRect(rx - d / 2, cy, d);
     }
+    L.closeBtn = {0, 0, 0, 0};
+    L.minBtn = {0, 0, 0, 0};
     (void)H;
     return L;
 }
@@ -921,10 +1054,16 @@ static void paintBar(HWND hwnd) {
         const COLORREF sub = RGB(110, 110, 118);
         double frac = (g_duration > 0) ? g_timePos / g_duration : 0;
         drawSlider(dc, L.seek, frac, accent);
-        gpText(g, fmtTime(g_timePos), L.time, g_fontBarSmall, sub, 2);
-        double remain = std::max(0.0, g_duration - g_timePos);
-        RECT rt = {W - S(14) - S(58), L.time.top, W - S(14), L.time.bottom};
-        gpText(g, L"-" + fmtTime(remain), rt, g_fontBarSmall, sub, 0);
+        gpText(g, fmtTime(g_timePos) + L" / " + fmtTime(g_duration), L.time, g_fontBarSmall, sub, 0);
+        RECT rt = {W - S(146), L.time.top, W - S(14), L.time.bottom};
+        std::wstring fname;
+        if (g_index >= 0 && g_index < (int)g_playlist.size()) fname = nameOf(g_playlist[g_index]);
+        gpText(g, fname, rt, g_fontBarSmall, sub, 2);
+        if (g_updateAvailable) {
+            float bx = (float)(W - S(18)), by = (float)S(12);
+            Gdiplus::SolidBrush bb(gpColor(RGB(255, 59, 48)));
+            g.FillEllipse(&bb, bx - S(5), by - S(5), (float)S(10), (float)S(10));
+        }
 
         COLORREF base = RGB(234, 234, 238);
         gpFillCircle(g, L.prev, buttonFill(BH_PREV, base));
@@ -1500,10 +1639,16 @@ static void captureFrame() {
 }
 
 // ---------- macOS 스타일 타이틀 바 (신호등 버튼) ----------
+static bool playbackChrome() { return g_loaded; }
+static int trafficClusterW() { return S(14) + 3 * S(12) + 2 * S(8) + S(14); }
 static RECT trafficRect(int i) {
-    int d = S(12), gap = S(8), left = S(14);
-    int cy = TITLE_H / 2;
-    int x = left + i * (d + gap);
+    // 오른쪽 위: 0 최소화(노랑), 1 최대화(초록), 2 닫기(빨강)
+    int d = S(12), gap = S(8);
+    RECT rc = {};
+    if (g_title) GetClientRect(g_title, &rc);
+    int cy = playbackChrome() ? (rc.bottom / 2) : TITLE_H / 2;
+    int right = rc.right - S(14);
+    int x = right - (3 - i) * d - (2 - i) * gap;
     return {x, cy - d / 2, x + d, cy - d / 2 + d};
 }
 static int trafficHit(int x, int y) {
@@ -1526,11 +1671,15 @@ static void paintTitle(HWND hwnd) {
         Gdiplus::Graphics g(dc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         bool active = GetForegroundWindow() == g_main;
-        g.Clear(gpColor(RGB(246, 246, 248)));
-        Gdiplus::Pen line(gpColor(RGB(222, 222, 228)), 1.0f);
-        g.DrawLine(&line, 0, H - 1, W, H - 1);
-        COLORREF cols[3] = {RGB(255, 95, 87), RGB(255, 189, 46), RGB(40, 200, 64)};
-        COLORREF edges[3] = {RGB(224, 68, 62), RGB(222, 161, 35), RGB(26, 171, 41)};
+        if (!playbackChrome()) {
+            g.Clear(gpColor(RGB(246, 246, 248)));
+            Gdiplus::Pen line(gpColor(RGB(222, 222, 228)), 1.0f);
+            g.DrawLine(&line, 0, H - 1, W, H - 1);
+        }
+        COLORREF cols[3] = {RGB(255, 189, 46), RGB(40, 200, 64), RGB(255, 95, 87)};
+        COLORREF edges[3] = {RGB(222, 161, 35), RGB(26, 171, 41), RGB(224, 68, 62)};
+        bool overlay = playbackChrome();
+        if (overlay) g.Clear(gpColor(RGB(0, 0, 0)));
         for (int i = 0; i < 3; i++) {
             RECT r = trafficRect(i);
             COLORREF c = active ? cols[i] : RGB(214, 214, 218);
@@ -1541,10 +1690,10 @@ static void paintTitle(HWND hwnd) {
                 float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f;
                 float s = (r.right - r.left) * 0.24f;
                 Gdiplus::Pen gp(Gdiplus::Color(190, 60, 20, 10), std::max(1.0f, (float)S(1.3)));
-                if (i == 0) {
+                if (i == 2) {
                     g.DrawLine(&gp, cx - s, cy - s, cx + s, cy + s);
                     g.DrawLine(&gp, cx + s, cy - s, cx - s, cy + s);
-                } else if (i == 1) {
+                } else if (i == 0) {
                     g.DrawLine(&gp, cx - s * 1.2f, cy, cx + s * 1.2f, cy);
                 } else {
                     Gdiplus::SolidBrush gb(Gdiplus::Color(200, 0, 70, 10));
@@ -1562,13 +1711,10 @@ static void paintTitle(HWND hwnd) {
                 }
             }
         }
-        std::wstring title = L"간단재생기";
-        if (g_index >= 0 && g_index < (int)g_playlist.size()) {
-            if (g_audioMode && !g_mediaTitle.empty()) title = g_mediaTitle;
-            else title = nameOf(g_playlist[g_index]);
+        if (!playbackChrome()) {
+            RECT tr = {S(90), 0, W - S(90), H};
+            gpText(g, L"간단재생기", tr, g_fontBarSmall, active ? RGB(60, 60, 66) : RGB(150, 150, 156));
         }
-        RECT tr = {S(90), 0, W - S(90), H};
-        gpText(g, title, tr, g_fontBarSmall, active ? RGB(60, 60, 66) : RGB(150, 150, 156));
     }
     BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
     SelectObject(dc, ob);
@@ -1594,9 +1740,9 @@ static LRESULT CALLBACK TitleProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         int hit = trafficHit(x, y);
-        if (hit == 1) { PostMessageW(g_main, WM_CLOSE, 0, 0); return 0; }
-        if (hit == 2) { ShowWindow(g_main, SW_MINIMIZE); return 0; }
-        if (hit == 3) { setFullscreen(!g_fullscreen); return 0; }
+        if (hit == 1) { ShowWindow(g_main, SW_MINIMIZE); return 0; }
+        if (hit == 2) { ShowWindow(g_main, IsZoomed(g_main) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+        if (hit == 3) { PostMessageW(g_main, WM_CLOSE, 0, 0); return 0; }
         // 위쪽 가장자리: 크기 조절
         if (y < S(5) && !IsZoomed(g_main)) {
             ReleaseCapture();
@@ -1726,8 +1872,8 @@ static void openDialog() {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn = {sizeof(ofn)};
     ofn.hwndOwner = g_main;
-    ofn.lpstrFilter = L"미디어 파일\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.wmv;*.flv;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.3gp;*.ogv;*.mp3;*.m4a;*.aac;*.flac;*.wav;*.ogg;*.oga;*.opus;*.wma;*.aiff;*.aif;*.ape;*.mka;*.m4b\0"
-                      L"동영상 파일\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.wmv;*.flv;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.3gp;*.ogv\0"
+    ofn.lpstrFilter = L"미디어 파일\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.wmv;*.flv;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.m2t;*.tp;*.trp;*.3gp;*.ogv;*.vob;*.mxf;*.mp3;*.m4a;*.aac;*.flac;*.wav;*.ogg;*.oga;*.opus;*.wma;*.aiff;*.aif;*.ape;*.mka;*.m4b\0"
+                      L"동영상 파일\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.wmv;*.flv;*.m4v;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.m2t;*.tp;*.trp;*.3gp;*.ogv;*.vob;*.mxf\0"
                       L"음악 파일\0*.mp3;*.m4a;*.aac;*.flac;*.wav;*.ogg;*.oga;*.opus;*.wma;*.aiff;*.aif;*.ape;*.mka;*.m4b\0"
                       L"모든 파일\0*.*\0";
     ofn.lpstrFile = file;
@@ -1783,6 +1929,7 @@ static void pollMpv() {
             mpvSetDouble("volume", g_volume);
             refreshNowPlaying();
             g_lastMouse = GetTickCount();
+            layoutChildren();
         }
     }
     g_timePos = mpvGetDouble("time-pos", g_timePos);
@@ -1796,6 +1943,58 @@ static void pollMpv() {
     }
 }
 #include "update.inc"
+
+
+static const UINT IDM_CTX_LIST = 0x1F20;
+static const UINT IDM_CTX_GUIDE = 0x1F21;
+static const UINT IDM_CTX_UPDATE = 0x1F22;
+static const UINT IDM_CTX_VERSION = 0x1F23;
+static void openFeatureGuide() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = exe;
+    size_t s = dir.find_last_of(L"\\/");
+    if (s != std::wstring::npos) dir = dir.substr(0, s);
+    std::wstring guide = dir + L"\\기능안내.png";
+    if (GetFileAttributesW(guide.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ShellExecuteW(nullptr, L"open", guide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else {
+        MessageBoxW(g_main,
+            L"간단재생기 기능 안내\n\n"
+            L"Space  재생 / 일시정지\n"
+            L"← / →  5초 이동 (Ctrl: 30초)\n"
+            L"↑ / ↓  볼륨\n"
+            L"PgUp / PgDn  이전 / 다음 파일\n"
+            L"1 / 2 / 3 / 4  화면 4분할 위치\n"
+            L"Enter  전체화면 전환 / 이전 상태로 복귀\n"
+            L"Esc  바탕화면 보기\n"
+            L"C / X / Z  속도 빠르게 / 느리게 / 1배\n"
+            L"P  화면 캡처\n"
+            L"오른쪽 클릭  메뉴 (파일 목록, 업데이트 확인)",
+            L"기능 안내", MB_OK | MB_ICONINFORMATION);
+    }
+}
+static void showContextMenu(HWND hwnd) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_CTX_LIST, g_listVisible ? L"파일 목록 닫기" : L"파일 목록");
+    AppendMenuW(m, MF_STRING, IDM_CTX_GUIDE, L"기능 안내");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_CTX_UPDATE, g_updateAvailable ? L"업데이트 확인  ● 새 버전 있음" : L"업데이트 확인");
+    AppendMenuW(m, MF_STRING, IDM_CTX_VERSION, L"버전 정보 (v0.2.2)");
+    POINT pt; GetCursorPos(&pt);
+    g_menuOpen = true;
+    showBar();
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    g_menuOpen = false;
+    DestroyMenu(m);
+    if (cmd == (int)IDM_CTX_LIST) toggleList();
+    else if (cmd == (int)IDM_CTX_GUIDE) openFeatureGuide();
+    else if (cmd == (int)IDM_CTX_UPDATE) startUpdateCheck(true);
+    else if (cmd == (int)IDM_CTX_VERSION) {
+        MessageBoxW(g_main, L"간단재생기 v0.2.2\n상명고 장인균 제작", L"버전 정보", MB_OK | MB_ICONINFORMATION);
+    }
+    SetFocus(g_main);
+}
 
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1837,25 +2036,38 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SYSCOMMAND:
         if ((wp & 0xFFF0) == IDM_CHECK_UPDATE) { startUpdateCheck(true); return 0; }
+        if ((wp & 0xFFF0) == IDM_CTX_UPDATE) { startUpdateCheck(true); return 0; }
         break;
     case WM_NCCALCSIZE: {
-        if (!wp || g_fullscreen) break;
-        NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
-        int fx = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-        int fy = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-        np->rgrc[0].left += fx;
-        np->rgrc[0].right -= fx;
-        np->rgrc[0].bottom -= fy;
-        if (IsZoomed(hwnd)) np->rgrc[0].top += fy;
+        // 테두리 없는 영상 창: 클라이언트 영역이 창 전체를 차지한다
+        if (!wp) break;
+        if (IsZoomed(hwnd)) {
+            NCCALCSIZE_PARAMS* np = (NCCALCSIZE_PARAMS*)lp;
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi = {sizeof(mi)};
+            GetMonitorInfoW(mon, &mi);
+            np->rgrc[0] = mi.rcWork;
+        }
         return 0;
     }
     case WM_NCHITTEST: {
-        LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
-        if (g_fullscreen || hit != HTCLIENT) return hit;
+        if (g_fullscreen) return HTCLIENT;
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        ScreenToClient(hwnd, &pt);
-        if (!IsZoomed(hwnd) && pt.y < S(5)) return HTTOP;
-        return hit;
+        RECT wr; GetWindowRect(hwnd, &wr);
+        int b = S(6);
+        if (!IsZoomed(hwnd)) {
+            bool left = pt.x < wr.left + b, right = pt.x >= wr.right - b;
+            bool top = pt.y < wr.top + b, bottom = pt.y >= wr.bottom - b;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+        }
+        return HTCLIENT;
     }
     case WM_ACTIVATE:
         if (g_title) InvalidateRect(g_title, nullptr, FALSE);
@@ -1888,10 +2100,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetFocus(hwnd);
         if (g_listVisible) closeList();
         showBar();
+        if (!g_fullscreen) {
+            ReleaseCapture();
+            POINT sp; GetCursorPos(&sp);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(sp.x, sp.y));
+        }
         return 0;
     case WM_RBUTTONDOWN:
         SetFocus(hwnd);
-        toggleList();
+        showContextMenu(hwnd);
         return 0;
     case WM_LBUTTONDBLCLK:
         setFullscreen(!g_fullscreen);
@@ -1912,8 +2129,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) {
             pollMpv();
-            // 커서가 바 위에 있어도 숨긴다. 슬라이더 드래그 중이거나
-            // 파일 목록이 열려 있을 때만 유지한다.
+            noteCursorActivity();
             tickOsd();
             if (shouldKeepBar()) {
                 if (!g_barVisible) showBar(true);
@@ -1932,7 +2148,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (wp != VK_ESCAPE) g_lastMouse = GetTickCount();
+        if (wp != VK_ESCAPE) { g_lastMouse = GetTickCount(); showBar(); }
         switch (wp) {
         case VK_SPACE:
             if (lp & (1 << 30)) break; // 키 반복은 무시 (연속 토글 방지)
@@ -1956,18 +2172,21 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case VK_OEM_6: stepSpeed(1); break;  // ]
         case VK_NEXT: playNext(1); break;
         case VK_PRIOR: playNext(-1); break;
+        case '1': case VK_NUMPAD1: placeInQuadrant(0); break;
+        case '2': case VK_NUMPAD2: placeInQuadrant(1); break;
+        case '3': case VK_NUMPAD3: placeInQuadrant(2); break;
+        case '4': case VK_NUMPAD4: placeInQuadrant(3); break;
+        case VK_RETURN:
+            if (lp & (1 << 30)) break;
+            setFullscreen(!g_fullscreen);
+            break;
         case VK_ESCAPE: {
-            if (g_listVisible) { closeList(); g_lastEsc = 0; break; }
-            if (g_panelVisible) { togglePanel(); g_lastEsc = 0; break; }
-            if (g_fullscreen) { setFullscreen(false); g_lastEsc = 0; break; }
-            DWORD now = GetTickCount();
-            if (g_lastEsc && now - g_lastEsc < 450) {
-                g_lastEsc = 0;
-                ShowWindow(hwnd, SW_MINIMIZE);
-            } else {
-                g_lastEsc = now;
-                restoreNormalSize();
-            }
+            // 바로 바탕화면: 전체화면이면 이전 창 상태로 돌린 뒤 최소화
+            if (g_listVisible) closeList();
+            if (g_panelVisible) togglePanel();
+            if (g_fullscreen) setFullscreen(false);
+            g_lastEsc = 0;
+            ShowWindow(hwnd, SW_MINIMIZE);
             break;
         }
         }
@@ -2096,9 +2315,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_main, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
 
-    g_bar = CreateWindowExW(WS_EX_LAYERED, L"VideoPlayerBar", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+    // 레이어드 자식 창은 실제 Windows의 OpenGL/DWM 조합에서 그려지지 않을 수 있다.
+    // 둥근 모서리는 SetWindowRgn으로 처리하므로 일반 자식 창으로 만든다.
+    g_bar = CreateWindowExW(0, L"VideoPlayerBar", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         0, 0, 960, BAR_H, g_main, nullptr, inst, nullptr);
-    SetLayeredWindowAttributes(g_bar, RGB(28, 28, 32), 255, LWA_COLORKEY);
     g_panel = CreateWindowExW(0, L"VideoPlayerPanel", L"", WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, PANEL_W, PANEL_H, g_main, nullptr, inst, nullptr);
     g_list = CreateWindowExW(0, L"VideoPlayerList", L"", WS_CHILD | WS_CLIPSIBLINGS,

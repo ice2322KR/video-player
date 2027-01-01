@@ -55,7 +55,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
           python tools\check_nsis_crc.py dist\VideoPlayer-Setup.exe
           if ($LASTEXITCODE -ne 0) { throw "NSIS integrity CRC check failed" }
-          Compress-Archive -Path dist\VideoPlayer.exe, dist\libmpv-2.dll -DestinationPath dist\VideoPlayer-portable.zip -Force
+          Copy-Item "docs\기능안내.png" dist\기능안내.png -Force
+          Compress-Archive -Path dist\VideoPlayer.exe, dist\libmpv-2.dll, dist\기능안내.png -DestinationPath dist\VideoPlayer-portable.zip -Force
           Get-ChildItem dist | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
       - name: Upload artifact
@@ -70,8 +71,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.1
-          name: 간단재생기 v0.2.1
+          tag_name: v0.2.2
+          name: 간단재생기 v0.2.2
           body: |
             음악 파일 재생, macOS 스타일 UI, 폴더 재생목록, 화면 캡처, 온라인 자동 업데이트 버전입니다.
             - VideoPlayer-Setup.exe: 설치 버전
